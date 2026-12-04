@@ -18,6 +18,7 @@ namespace GHelper.Input
         System.Timers.Timer timer = new System.Timers.Timer(AppConfig.Get("keyboard_timeout_refresh", 1000));
         System.Timers.Timer slateTimer = new System.Timers.Timer(2000);
         private static int slateState = -1;
+        private static bool slateElevateSuppressed = false;
         private static int polledSlateMode = int.MinValue;
         private static int polledTabletState = int.MinValue;
         public static bool backlightActivity = true;
@@ -919,19 +920,54 @@ namespace GHelper.Input
             if (current is int currentValue && currentValue == state) return;
 
             Logger.WriteLine($"Slate mode sync: ConvertibleSlateMode -> {state}");
-            SetSlateMode(state);
+            if (!SetSlateMode(state) && !ProcessHelper.IsUserAdministrator()) ElevateForSlateSyncOnce();
         }
 
-        public static void SetSlateMode(int status)
+        public static bool SetSlateMode(int status)
         {
             try
             {
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\PriorityControl", "ConvertibleSlateMode", status, RegistryValueKind.DWord);
                 Logger.WriteLine("Setting ConvertibleSlateMode : " + status);
+                return true;
             } catch (Exception ex)
             {
                 Logger.WriteLine("Can't set ConvertibleSlateMode: " + ex.Message);
+                return false;
             }
+        }
+
+        // Auto-elevate on need: the user runs G-Helper unelevated by default,
+        // so when a slate sync is genuinely pending (hardware state differs
+        // from the registry value) and the write just failed for want of
+        // administrator rights, relaunch elevated via ProcessHelper.RunAsAdmin
+        // instead of failing silently until the next divergence. RunAsAdmin
+        // relaunches this exe with the "runas" verb and exits this instance;
+        // no slate state has to be handed over, because the elevated
+        // instance's own watcher is state-driven - its first poll sees the
+        // same divergence and performs the pending write. (The caller's
+        // config folder IS handed over, by RunAsAdmin itself - see
+        // DataFolder - so the elevated instance keeps the user's settings.)
+        //
+        // One attempt per process run, by design: the suppression flag is a
+        // plain static, deliberately NOT persisted - a declined prompt must
+        // never mute the next run. The note is logged at the attempt rather
+        // than after it, because RunAsAdmin swallows the decline exception
+        // itself (it logs the UAC cancellation message) and exits the process
+        // when elevation is granted, so "still running afterwards" cannot be
+        // distinguished reliably from here; the line is worded for the
+        // decline case it exists for. After a decline, later divergences keep
+        // attempting (and logging) the write exactly as before, just without
+        // another prompt. Hardware evidence (2026-12-04, GZ302EA, services
+        // purged): unelevated, a detach was polled and logged, the write was
+        // denied, and ConvertibleSlateMode stayed at the stale laptop value.
+        private static void ElevateForSlateSyncOnce()
+        {
+            if (slateElevateSuppressed) return;
+            slateElevateSuppressed = true;
+
+            Logger.WriteLine("Slate sync: requesting elevation to write ConvertibleSlateMode (single attempt per session; if the prompt is declined, auto-elevation is suppressed until restart and slate writes keep failing as logged)");
+            ProcessHelper.RunAsAdmin();
         }
 
         public static void TabletMode()
