@@ -857,6 +857,9 @@ namespace GHelper
         // service purge (guide §4). Enumerates the purge-list services that are
         // actually installed, asks for confirmation listing exactly those, then
         // stops + disables them and reports the verified per-service result.
+        // The purge also disables the services' companion scheduled tasks
+        // (listed in the same confirmation, reported in the same results);
+        // Start re-enables them from the "purged_tasks" record.
         // The ATKWMIACPIIO kernel driver is not a service and is never touched;
         // services are disabled, never deleted, so the guide's rollback applies.
         public void PurgeServices()
@@ -865,12 +868,16 @@ namespace GHelper
             Task.Run(() =>
             {
                 var installed = AsusService.GetPurgeServiceStates();
+                var (companionTasks, taskEnumError) = AsusService.GetPurgeCompanionTasks();
+                var tasksToDisable = companionTasks.Where(t => t.Enabled).ToList();
                 if (IsDisposed) return;
                 Invoke(() =>
                 {
-                    if (installed.Count == 0)
+                    if (installed.Count == 0 && tasksToDisable.Count == 0)
                     {
-                        MessageBox.Show("None of the ASUS services from the purge list are installed on this machine.", "Purge ASUS Services", MessageBoxButtons.OK);
+                        MessageBox.Show("None of the ASUS services from the purge list are installed on this machine." +
+                            (taskEnumError != null ? "\n\nScheduled tasks could not be enumerated: " + taskEnumError : ""),
+                            "Purge ASUS Services", MessageBoxButtons.OK);
                         buttonPurgeServices.Enabled = true;
                         return;
                     }
@@ -880,8 +887,18 @@ namespace GHelper
                         if (installed.TryGetValue(name, out var state))
                             lines.Add("- " + name + " (" + state.State + ", start: " + state.StartMode + ")");
 
+                    // Companion scheduled tasks of the purged services are
+                    // disabled too (see AsusService): list the enabled ones
+                    // the purge will disable, or note the enumeration failure
+                    // - the service purge runs either way.
+                    string taskSection = "";
+                    if (taskEnumError != null)
+                        taskSection = "\n\nScheduled tasks could not be enumerated (" + taskEnumError + "); the service purge will still run.";
+                    else if (tasksToDisable.Count > 0)
+                        taskSection = "\n\nAlso disable these scheduled tasks?\n\n" + string.Join("\n", tasksToDisable.Select(t => "- " + t.Name + " (Enabled)"));
+
                     DialogResult confirm = MessageBox.Show(
-                        "Stop and disable these ASUS services?\n\n" + string.Join("\n", lines) +
+                        "Stop and disable these ASUS services?\n\n" + string.Join("\n", lines) + taskSection +
                         "\n\nThey will stay disabled until re-enabled. The ASUS kernel driver (ATKWMIACPIIO) is not touched, and this is reversible - see the ASUS-Free Setup guide's rollback section.",
                         "Purge ASUS Services", MessageBoxButtons.YesNo);
 
@@ -895,6 +912,7 @@ namespace GHelper
                     Task.Run(() =>
                     {
                         var results = AsusService.PurgeAsusServices();
+                        var taskResults = AsusService.DisablePurgeCompanionTasks();
                         Program.inputDispatcher?.Init();
                         if (IsDisposed) return;
                         BeginInvoke(delegate
@@ -902,6 +920,11 @@ namespace GHelper
                             var report = new List<string>();
                             foreach (var (name, purged, detail) in results)
                                 report.Add((purged ? "OK      " : "FAILED") + "  " + name + (!purged && detail != null ? "  (" + detail + ")" : ""));
+                            if (taskResults.Error != null)
+                                report.Add("FAILED  scheduled tasks  (" + taskResults.Error + ")");
+                            else
+                                foreach (var (name, disabled, detail) in taskResults.Results)
+                                    report.Add((disabled ? "OK      " : "FAILED") + "  task: " + name + (!disabled && detail != null ? "  (" + detail + ")" : ""));
                             MessageBox.Show("Purge results:\n\n" + string.Join("\n", report), "Purge ASUS Services", MessageBoxButtons.OK);
                             buttonPurgeServices.Enabled = true;
                             InitServices();
