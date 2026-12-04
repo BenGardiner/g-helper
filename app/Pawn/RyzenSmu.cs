@@ -96,6 +96,28 @@ namespace PawnIO
                                // absent on Raven (0x1Exxxx) and Raphael (0x54xxxx)
     );
 
+    // GPU telemetry from the Strix Halo (0x64xxxx) PM table.
+    // Offsets are float indices into the full 916-float table:
+    //   157       — GFX activity as a 0-1 fraction. Identified on
+    //                 hardware (Flow Z13 GZ302EA, table ver 0x64020C):
+    //                 0.015-0.035 at idle (ADL activity 1) vs
+    //                 0.287/0.315 under a pure-3D load (Task Manager
+    //                 GPU counters ~30%, ADL activity 35-39).
+    //   339 (0x54C) — GFX voltage (settled on hardware: 0.906-0.949 V
+    //                 clocked up, 0.000 power-gated; RyzenAdj's name).
+    //   340 (0x550) — GFX temperature, named by both codebases.
+    //   341 (0x554) — unnamed; ruled out as GFX activity on hardware
+    //                 (0.000 across idle and load). Exposed raw.
+    //   342 (0x558) — GFX clock (MHz), named by both codebases.
+    public sealed record GfxTelemetry(
+        uint TableVersion,
+        float Field339,
+        float GfxTemp,
+        float Field341,
+        float GfxClock,
+        float GfxActivity
+    );
+
     public sealed class RyzenSmuService : IDisposable
     {
         private const int MAILBOX_TIMEOUT_MS = 200;
@@ -288,6 +310,61 @@ namespace PawnIO
                 Slow:     floats[4],
                 TctlTemp: floats[thmIdx],
                 ApuSlow:  HasApuSlowField(tableVersion) ? floats[6] : null
+            );
+        }
+
+        // Reads the FULL Strix Halo PM table (0xE50 bytes = 916 floats) and
+        // returns the GFX fields (float indices 157, 339-342). Returns null
+        // for any other table family: the offsets are only proven for the
+        // 0x64xxxx tables (339-342: RyzenAdj lib/api.c, ZenMaster
+        // sensors.py; 157 identified on hardware, see the record above).
+        // The first successful read also logs the entire table once, so a
+        // log captured at idle vs under GPU load can be diffed to identify
+        // unnamed fields.
+        private bool _pmTableFullDumped;
+
+        public GfxTelemetry? GetGfxTelemetry()
+        {
+            ulong[] resolveOut = new ulong[2];
+            if (!_io.Execute("ioctl_resolve_pm_table", null, resolveOut))
+                return null;
+            uint tableVersion = (uint)resolveOut[0];
+            if ((tableVersion >> 16) != 0x64)
+                return null;
+
+            _io.Execute("ioctl_update_pm_table", null, null);
+            Thread.Sleep(100);
+            if (!_io.Execute("ioctl_update_pm_table", null, null))
+                return null;
+            Thread.Sleep(200);
+
+            // 0xE50 bytes = 459 ulongs; the read count is caller-chosen
+            // (LibreHardwareMonitor reads the full table the same way).
+            ulong[] words = new ulong[459];
+            if (!_io.Execute("ioctl_read_pm_table", null, words))
+                return null;
+
+            ReadOnlySpan<float> floats = MemoryMarshal.Cast<ulong, float>(words);
+            if (floats.Length <= 342 || floats[0] == 0f)
+                return null;
+
+            if (!_pmTableFullDumped)
+            {
+                _pmTableFullDumped = true;
+                var sb = new System.Text.StringBuilder();
+                sb.Append($"PMTableFull ver=0x{tableVersion:X6} floats:");
+                for (int i = 0; i < floats.Length; i++)
+                    sb.Append($" [{i}]={floats[i]:G6}");
+                Logger.WriteLine(sb.ToString());
+            }
+
+            return new GfxTelemetry(
+                TableVersion: tableVersion,
+                Field339: floats[339],
+                GfxTemp:  floats[340],
+                Field341: floats[341],
+                GfxClock: floats[342],
+                GfxActivity: floats[157]
             );
         }
 

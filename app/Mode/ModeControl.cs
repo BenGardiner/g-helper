@@ -44,6 +44,9 @@ namespace GHelper.Mode
         public static bool IsPawnAvailable()  => GetSmu() != null;
         public static bool IsPawnInstalled()   => RyzenSmuService.IsPawnInstalled();
 
+        // Shared SMU handle for other subsystems (e.g. AMD GPU telemetry).
+        public static RyzenSmuService? GetSmuService() => GetSmu();
+
         static System.Timers.Timer? reapplyTimer;
         static System.Timers.Timer modeToggleTimer = default!;
         static CancellationTokenSource _modeCts = new();
