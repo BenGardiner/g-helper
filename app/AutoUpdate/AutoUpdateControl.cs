@@ -21,7 +21,11 @@ namespace GHelper.AutoUpdate
         {
             settings = settingsForm;
             var appVersion = new Version(Assembly.GetExecutingAssembly().GetName().Version.ToString());
-            settings.SetVersionLabel(Properties.Strings.VersionLabel + $": {appVersion.Major}.{appVersion.Minor}.{appVersion.Build}");
+            var infoVersion = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            // Fork integration (dev) builds carry a marker in InformationalVersion (e.g. "0.295-dev+BenGardiner"):
+            // show it verbatim so a dev build is recognisable at a glance. Plain builds keep the numeric label.
+            var versionText = infoVersion is not null && infoVersion.Contains('-') ? infoVersion : $"{appVersion.Major}.{appVersion.Minor}.{appVersion.Build}";
+            settings.SetVersionLabel(Properties.Strings.VersionLabel + $": {versionText}");
         }
 
         public void CheckForUpdates()
