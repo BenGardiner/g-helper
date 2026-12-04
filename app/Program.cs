@@ -45,13 +45,40 @@ namespace GHelper
         // The main entry point for the application
         public static void Main(string[] args)
         {
+            // Config hand-off (fork addition): a self-relaunch (auto-elevate
+            // on need, purge button, ...) carries the calling user's data
+            // folder as a "configdir=<path>" argument, so this instance keeps
+            // using the caller's config instead of the admin account's own
+            // profile. This must be parsed before anything touches AppConfig
+            // or Logger - both resolve the data folder from the current
+            // account's profile on first use. The token is not an action: it
+            // is filtered out wherever it appears, and it is honoured only
+            // when it names an existing folder literally called "GHelper"
+            // (the shape of a real profile data folder); anything else is
+            // ignored and the instance uses its own profile, exactly like
+            // stock. See DataFolder for the rationale.
+            string action = "";
+            foreach (string arg in args)
+            {
+                if (arg.StartsWith(DataFolder.ArgPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string candidate = arg.Substring(DataFolder.ArgPrefix.Length).Trim('"');
+                    if (candidate.Length > 0 && Directory.Exists(candidate) &&
+                        string.Equals(Path.GetFileName(candidate.TrimEnd('\\')), "GHelper", StringComparison.OrdinalIgnoreCase))
+                        DataFolder.Override = candidate;
+                }
+                else if (action.Length == 0)
+                {
+                    action = arg;
+                }
+            }
+            if (DataFolder.Override is not null)
+                Logger.WriteLine("Data folder hand-off: using the calling user's config folder " + DataFolder.Override);
+
             Application.SetHighDpiMode(HighDpiMode.SystemAware);
 
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Logger.WriteLine("Unhandled: " + e.ExceptionObject);
             TaskScheduler.UnobservedTaskException += (s, e) => { Logger.WriteLine("Unobserved: " + e.Exception); e.SetObserved(); };
-
-            string action = "";
-            if (args.Length > 0) action = args[0];
 
             if (action == "charge")
             {

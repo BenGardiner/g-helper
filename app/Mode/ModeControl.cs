@@ -389,6 +389,20 @@ namespace GHelper.Mode
                     ProcessHelper.RunAsAdmin("cpu");
                     return;
                 }
+                else if (!ProcessHelper.ElevateOncePerSession("ryzen-autoapply", "SMU power limits pending"))
+                {
+                    // Automatic application on an AMD model without ACPI
+                    // PPT nodes: the SMU is the only path for these limits
+                    // and PawnIO needs administrator rights, so this used
+                    // to fall through with no write and no log (elevation
+                    // audit C2). Elevate once per session - shared with
+                    // the UV/temp auto-apply attempt, so the two cannot
+                    // prompt twice - and let the elevated instance's own
+                    // AutoPower write the limits. ACPI-supported models
+                    // (including the Flow Z13) take the branch above and
+                    // are untouched.
+                    Logger.WriteLine("SMU power limits skipped: running unelevated and auto-elevation was already attempted this session; limits not written");
+                }
             }
 
             if (allAMD) // CPU limit all amd models
@@ -523,11 +537,49 @@ namespace GHelper.Mode
             }
         }
 
+        // True when SetRyzen's body would actually write something: a
+        // non-zero undervolt offset in range (all-core, per-core, or iGPU)
+        // or a CPU temperature limit below the default. Mirrors the body's
+        // own conditions, minus the writes of zero/default values, which
+        // are no-ops not worth a UAC prompt.
+        private bool HasPendingRyzenSettings()
+        {
+            if (CpuInfo.IsSupportedUV() && AppConfig.GetModeString("cpu_uv_cores") is not null) return true;
+
+            int cpuUV = AppConfig.GetMode("cpu_uv", 0);
+            if (CpuInfo.IsSupportedUV() && cpuUV != 0 && cpuUV >= CpuInfo.MinCPUUV && cpuUV <= CpuInfo.MaxCPUUV) return true;
+
+            int igpuUV = AppConfig.GetMode("igpu_uv", 0);
+            if (CpuInfo.IsSupportedUViGPU() && igpuUV != 0 && igpuUV >= CpuInfo.MinIGPUUV && igpuUV <= CpuInfo.MaxIGPUUV) return true;
+
+            int cpuTemp = AppConfig.GetMode("cpu_temp");
+            if (cpuTemp >= CpuInfo.MinTemp && cpuTemp < CpuInfo.DefaultTemp) return true;
+
+            return false;
+        }
+
         public string SetRyzen(bool launchAsAdmin = false)
         {
             if (!ProcessHelper.IsUserAdministrator())
             {
-                if (launchAsAdmin) ProcessHelper.RunAsAdmin("uv");
+                if (launchAsAdmin)
+                {
+                    ProcessHelper.RunAsAdmin("uv");
+                }
+                else if (HasPendingRyzenSettings())
+                {
+                    // Automatic application (app start / mode switch via
+                    // AutoRyzen): the SMU writes below go through PawnIO,
+                    // openable by administrators only, so an unelevated
+                    // instance used to return here without even a log line
+                    // while the UI showed the values as set (elevation
+                    // audit C1). Elevate once per session instead; the
+                    // elevated instance applies on its normal start/mode
+                    // flow. The manual Fans Apply path (launchAsAdmin)
+                    // above is unchanged.
+                    if (!ProcessHelper.ElevateOncePerSession("ryzen-autoapply", "Ryzen undervolt / CPU temperature limit pending"))
+                        Logger.WriteLine("Ryzen UV/temp auto-apply skipped: running unelevated and auto-elevation was already attempted this session; values not written");
+                }
                 return string.Empty;
             }
 
@@ -628,7 +680,19 @@ namespace GHelper.Mode
         {
             if (!CpuInfo.IsAMD) return;
             if (!AppConfig.IsApplyUV()) return;
-            if (!ProcessHelper.IsUserAdministrator()) return;
+            if (!ProcessHelper.IsUserAdministrator())
+            {
+                // Same silent gate as SetRyzen's (audit C1), on the
+                // session-unlock path: elevate once per session - the
+                // shared "ryzen-autoapply" attempt, so a declined prompt
+                // there also suppresses this one - but only when a
+                // below-default limit is actually configured.
+                int cpuTemp = AppConfig.GetMode("cpu_temp");
+                if (cpuTemp >= CpuInfo.MinTemp && cpuTemp < CpuInfo.DefaultTemp
+                    && !ProcessHelper.ElevateOncePerSession("ryzen-autoapply", "CPU temperature limit pending"))
+                    Logger.WriteLine("AutoCPUTemp skipped: running unelevated and auto-elevation was already attempted this session; limit not written");
+                return;
+            }
 
             try
             {

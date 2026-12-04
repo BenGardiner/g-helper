@@ -645,8 +645,26 @@ namespace GHelper.Helpers
         public static void StopOnStartup()
         {
             if (AppConfig.Is("services_skip")) return;
-            if (!AppConfig.Is("services_disabled") || !ProcessHelper.IsUserAdministrator()) return;
-            if (GetRunningCount() == 0) return;
+            if (!AppConfig.Is("services_disabled")) return;
+
+            // The running check is a read-only WMI query, so it runs in any
+            // instance: only ask for elevation when services genuinely came
+            // back (elevation audit C4 - the administrator check used to sit
+            // in front of this check, so an always-unelevated user's
+            // instance returned here on every launch, revived services were
+            // never re-stopped, and nothing logged why). When elevation is
+            // granted, the relaunched instance runs this same method at its
+            // own startup and performs the re-stop - no state is handed
+            // over, the check is state-driven.
+            int running = GetRunningCount();
+            if (running == 0) return;
+
+            if (!ProcessHelper.IsUserAdministrator())
+            {
+                if (!ProcessHelper.ElevateOncePerSession("services-restop", $"{running} ASUS service(s) running at startup"))
+                    Logger.WriteLine($"ASUS services running at startup: {running}, but re-stopping them needs administrator rights and auto-elevation was already attempted this session; leaving them running");
+                return;
+            }
 
             Logger.WriteLine("ASUS services revived, re-stopping on startup");
             Task.Run(() =>

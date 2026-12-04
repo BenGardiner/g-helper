@@ -3,7 +3,10 @@ using GHelper.Helpers;
 
 public static class Logger
 {
-    public static string appPath = Environment.GetFolderPath(ProcessHelper.IsRunningAsSystem() ? Environment.SpecialFolder.CommonApplicationData : Environment.SpecialFolder.ApplicationData) + "\\GHelper";
+    // The log lives in the same data folder as the config, so it follows the
+    // same hand-off: an auto-elevated instance keeps logging into the calling
+    // user's folder instead of switching to the admin profile's (see DataFolder).
+    public static string appPath = DataFolder.Override ?? (Environment.GetFolderPath(ProcessHelper.IsRunningAsSystem() ? Environment.SpecialFolder.CommonApplicationData : Environment.SpecialFolder.ApplicationData) + "\\GHelper");
     public static string logFile = appPath + "\\log.txt";
 
     private static readonly Random _random = new Random();
