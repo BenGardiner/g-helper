@@ -1,0 +1,478 @@
+using GHelper.Helpers;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+
+namespace GHelper.Gpu.AMD;
+
+// Task Manager-path GPU telemetry fallback (WDDM channel).
+//
+// When neither the SMU PM table (PawnIO, needs elevation) nor ADL
+// (breaks when Adrenalin is uninstalled) can serve the iGPU sensors,
+// the readings Task Manager shows are still available unelevated,
+// because they come from the WDDM kernel graphics stack rather than
+// from a vendor user-mode library:
+//
+//   * Load %  — the PDH performance counters "\GPU Engine(*)\
+//     Utilization Percentage": every engine instance of an adapter is
+//     summed and the total capped at 100, the same aggregation the
+//     Z13-SMU-Telemetry-Run.ps1 sampler proved against Task Manager
+//     on hardware (IDLE 0.2% / LOAD 30.3% avg, 95.2% peak).
+//   * Temp °C — D3DKMTQueryAdapterInfo with
+//     KMTQAITYPE_ADAPTERPERFDATA (gdi32): the display miniport fills
+//     DXGK_ADAPTER_PERFDATA, whose Temperature member is documented
+//     by Microsoft as deci-Celsius (1 = 0.1 C). This is the value
+//     Task Manager displays (ZenTalk report of 73 C via "D3DKMT
+//     adapter perf data, the source Task Manager uses" on a Radeon
+//     8060S; Microsoft PowerToys issue #46434 proposes the same).
+//
+// Everything here is best-effort: any failure (counter set missing,
+// access denied — a restricted account on NFORM was denied the GPU
+// Engine counters — driver without perf data, implausible value)
+// disables that source for the rest of the session with at most one
+// log line, and the getters return null instead of throwing.
+internal static class WddmGpuFallback
+{
+    private static readonly object Lock = new();
+
+    // Poll at the same cadence as the SMU cache in AmdGpuControl.
+    private const int CacheMs = 2000;
+
+    // ------------------------------------------------------------------
+    // Adapter selection. PDH instance names and D3DKMT both key
+    // adapters by LUID, so one resolved target LUID serves both
+    // sources. Resolution order: the only D3DKMT adapter; else the
+    // first D3DKMT adapter that also owns PDH engine instances; else,
+    // when D3DKMT enumeration fails entirely, a lone PDH adapter.
+    // ------------------------------------------------------------------
+    private static bool _adapterResolved;
+    private static ulong? _targetLuid;
+
+    private static ulong? TargetLuid()
+    {
+        if (_adapterResolved) return _targetLuid;
+        _adapterResolved = true;
+
+        List<ulong> adapters = Kmt.EnumAdapterLuids();
+        if (adapters.Count == 1)
+        {
+            _targetLuid = adapters[0];
+            return _targetLuid;
+        }
+
+        if (adapters.Count > 1)
+        {
+            HashSet<ulong> pdhLuids = Pdh.PeekAdapterLuids();
+            foreach (ulong luid in adapters)
+                if (pdhLuids.Contains(luid))
+                {
+                    _targetLuid = luid;
+                    return _targetLuid;
+                }
+            _targetLuid = adapters[0];
+            return _targetLuid;
+        }
+
+        HashSet<ulong> only = Pdh.PeekAdapterLuids();
+        if (only.Count == 1)
+            foreach (ulong luid in only)
+                _targetLuid = luid;
+
+        return _targetLuid;
+    }
+
+    // ------------------------------------------------------------------
+    // Load % via PDH GPU Engine counters
+    // ------------------------------------------------------------------
+    private static int? _load;
+    private static long _loadTime = -CacheMs;
+
+    public static int? GetLoadPercent()
+    {
+        lock (Lock)
+        {
+            if (Environment.TickCount64 - _loadTime < CacheMs) return _load;
+            _loadTime = Environment.TickCount64;
+            _load = null;
+
+            ulong? luid = TargetLuid();
+            if (luid is null) return null;
+
+            Dictionary<ulong, double>? sums = Pdh.CollectAdapterSums();
+            if (sums is null) return null;
+
+            if (!sums.TryGetValue((ulong)luid, out double total)) return null;
+            _load = (int)Math.Round(Math.Clamp(total, 0, 100));
+            return _load;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Temperature via D3DKMT adapter perf data
+    // ------------------------------------------------------------------
+    private static int? _temp;
+    private static long _tempTime = -CacheMs;
+
+    public static int? GetTemperatureC()
+    {
+        lock (Lock)
+        {
+            if (Environment.TickCount64 - _tempTime < CacheMs) return _temp;
+            _tempTime = Environment.TickCount64;
+            _temp = null;
+
+            ulong? luid = TargetLuid();
+            if (luid is null) return null;
+
+            _temp = Kmt.QueryTemperatureC((ulong)luid);
+            return _temp;
+        }
+    }
+
+    // ==================================================================
+    // PDH: one query, opened once and reused; a wildcard counter whose
+    // formatted array is re-read on every collect.
+    // ==================================================================
+    private static class Pdh
+    {
+        private const uint PDH_FMT_DOUBLE = 0x00000200;
+        private const uint PDH_MORE_DATA = 0x800007D2;
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhOpenQuery(string? szDataSource, nint dwUserData, out nint phQuery);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhAddEnglishCounterW(nint hQuery, string szFullCounterPath, nint dwUserData, out nint phCounter);
+
+        [DllImport("pdh.dll")]
+        private static extern uint PdhCollectQueryData(nint hQuery);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhGetFormattedCounterArrayW(nint hCounter, uint dwFormat, ref uint lpdwBufferSize, ref uint lpdwItemCount, nint ItemBuffer);
+
+        [DllImport("pdh.dll")]
+        private static extern uint PdhCloseQuery(nint hQuery);
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct PDH_FMT_COUNTERVALUE
+        {
+            [FieldOffset(0)] public uint CStatus;
+            [FieldOffset(8)] public double doubleValue;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PDH_FMT_COUNTERVALUE_ITEM
+        {
+            [MarshalAs(UnmanagedType.LPWStr)] public string? szName;
+            public PDH_FMT_COUNTERVALUE FmtValue;
+        }
+
+        // Instance names look like:
+        // pid_1234_luid_0x00000000_0x00ABCDEF_phys_0_eng_0_engtype_3D
+        private static readonly Regex LuidPattern = new(@"luid_0x([0-9a-fA-F]+)_0x([0-9a-fA-F]+)", RegexOptions.Compiled);
+
+        private static nint _query;
+        private static nint _counter;
+        private static bool _failed;
+
+        private static bool EnsureQuery()
+        {
+            if (_counter != nint.Zero) return true;
+            if (_failed) return false;
+
+            try
+            {
+                // English counter path: the counter set name is
+                // localized on non-English Windows installs.
+                if (PdhOpenQuery(null, nint.Zero, out _query) != 0 ||
+                    PdhAddEnglishCounterW(_query, @"\GPU Engine(*)\Utilization Percentage", nint.Zero, out _counter) != 0)
+                {
+                    Disable("counter set unavailable");
+                    return false;
+                }
+                // Rate counters need a priming collect before the
+                // first formatted read returns valid data.
+                PdhCollectQueryData(_query);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Disable(ex.Message);
+                return false;
+            }
+        }
+
+        private static void Disable(string reason)
+        {
+            _failed = true;
+            if (_query != nint.Zero)
+            {
+                try { PdhCloseQuery(_query); } catch { }
+                _query = nint.Zero;
+                _counter = nint.Zero;
+            }
+            Logger.WriteLine($"GPU fallback: PDH GPU Engine counters unavailable ({reason}); load fallback disabled");
+        }
+
+        // Adapter LUIDs that own at least one engine instance; used
+        // only for adapter selection, so an empty set is not an error.
+        public static HashSet<ulong> PeekAdapterLuids()
+        {
+            Dictionary<ulong, double>? sums = CollectAdapterSums();
+            return sums is null ? new HashSet<ulong>() : new HashSet<ulong>(sums.Keys);
+        }
+
+        // Sum of every engine instance per adapter LUID, or null when
+        // the counters cannot be read at all.
+        public static Dictionary<ulong, double>? CollectAdapterSums()
+        {
+            if (!EnsureQuery()) return null;
+
+            try
+            {
+                uint status = PdhCollectQueryData(_query);
+                if (status != 0)
+                {
+                    Disable($"collect failed 0x{status:X8}");
+                    return null;
+                }
+
+                uint bufferSize = 0, itemCount = 0;
+                status = PdhGetFormattedCounterArrayW(_counter, PDH_FMT_DOUBLE, ref bufferSize, ref itemCount, nint.Zero);
+                if (status != PDH_MORE_DATA || bufferSize == 0) return null;
+
+                nint buffer = Marshal.AllocHGlobal((int)bufferSize);
+                try
+                {
+                    status = PdhGetFormattedCounterArrayW(_counter, PDH_FMT_DOUBLE, ref bufferSize, ref itemCount, buffer);
+                    if (status != 0) return null;
+
+                    int itemSize = Marshal.SizeOf<PDH_FMT_COUNTERVALUE_ITEM>();
+                    var sums = new Dictionary<ulong, double>();
+                    for (int i = 0; i < itemCount; i++)
+                    {
+                        var item = Marshal.PtrToStructure<PDH_FMT_COUNTERVALUE_ITEM>(buffer + i * itemSize);
+                        // 0 = valid data, 1 = new data; anything else
+                        // (no data, invalid data) is skipped.
+                        if (item.FmtValue.CStatus > 1 || item.szName is null) continue;
+
+                        Match m = LuidPattern.Match(item.szName);
+                        if (!m.Success) continue;
+
+                        ulong luid = (Convert.ToUInt64(m.Groups[1].Value, 16) << 32)
+                                   | Convert.ToUInt64(m.Groups[2].Value, 16);
+                        double value = Math.Max(0, item.FmtValue.doubleValue);
+                        sums[luid] = sums.GetValueOrDefault(luid) + value;
+                    }
+                    return sums;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            catch (Exception ex)
+            {
+                Disable(ex.Message);
+                return null;
+            }
+        }
+    }
+
+    // ==================================================================
+    // D3DKMT (gdi32): adapter enumeration + ADAPTERPERFDATA temperature
+    // ==================================================================
+    private static class Kmt
+    {
+        // KMTQUERYADAPTERINFOTYPE.KMTQAITYPE_ADAPTERPERFDATA.
+        // d3dkmthk.h does not assign the number in the public docs;
+        // 62 is the value in the WDK header order and in shipping
+        // open-source readers (see notes). The output struct is 64
+        // bytes with Temperature (deci-Celsius) at offset 56, per
+        // Microsoft's DXGK_ADAPTER_PERFDATA documentation.
+        private const int KmtqAdapterPerfData = 62;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LUID
+        {
+            public uint LowPart;
+            public int HighPart;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_ENUMADAPTERS
+        {
+            public uint NumAdapters;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public D3DKMT_ADAPTERINFO[] Adapters;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_ADAPTERINFO
+        {
+            public uint hAdapter;
+            public LUID AdapterLuid;
+            public uint NumOfSources;
+            public int bPresent;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_OPENADAPTERFROMLUID
+        {
+            public LUID AdapterLuid;
+            public uint hAdapter;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_CLOSEADAPTER
+        {
+            public uint hAdapter;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_QUERYADAPTERINFO
+        {
+            public uint hAdapter;
+            public int Type;
+            public nint pPrivateDriverData;
+            public uint PrivateDriverDataSize;
+        }
+
+        // User-mode twin of DXGK_ADAPTER_PERFDATA (d3dkmdt.h):
+        // Temperature is "the main temperature sensors reading in
+        // decimal Celsius. 1 = 0.1C".
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3DKMT_ADAPTER_PERFDATA
+        {
+            public uint PhysicalAdapterIndex;
+            public ulong MemoryFrequency;
+            public ulong MaxMemoryFrequency;
+            public ulong MaxMemoryFrequencyOC;
+            public ulong MemoryBandwidth;
+            public ulong PCIEBandwidth;
+            public uint FanRPM;
+            public uint Power;
+            public uint Temperature;
+            public byte PowerStateOverride;
+        }
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTEnumAdapters(ref D3DKMT_ENUMADAPTERS pEnumAdapters);
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTOpenAdapterFromLuid(ref D3DKMT_OPENADAPTERFROMLUID pOpenAdapter);
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTCloseAdapter(ref D3DKMT_CLOSEADAPTER pCloseAdapter);
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTQueryAdapterInfo(ref D3DKMT_QUERYADAPTERINFO pQueryAdapterInfo);
+
+        private static bool _enumFailed;
+        private static bool _tempFailed;
+
+        public static List<ulong> EnumAdapterLuids()
+        {
+            var luids = new List<ulong>();
+            if (_enumFailed) return luids;
+
+            try
+            {
+                var enumeration = new D3DKMT_ENUMADAPTERS
+                {
+                    NumAdapters = 16,
+                    Adapters = new D3DKMT_ADAPTERINFO[16]
+                };
+                if (D3DKMTEnumAdapters(ref enumeration) != 0)
+                {
+                    _enumFailed = true;
+                    return luids;
+                }
+                uint count = Math.Min(enumeration.NumAdapters, 16u);
+                for (int i = 0; i < count; i++)
+                {
+                    LUID l = enumeration.Adapters[i].AdapterLuid;
+                    luids.Add(((ulong)(uint)l.HighPart << 32) | l.LowPart);
+                }
+            }
+            catch
+            {
+                _enumFailed = true;
+            }
+            return luids;
+        }
+
+        public static int? QueryTemperatureC(ulong luid)
+        {
+            if (_tempFailed) return null;
+
+            uint hAdapter = 0;
+            try
+            {
+                // The documented struct is 64 bytes; refuse to query
+                // with a mismatched layout rather than read garbage.
+                if (Marshal.SizeOf<D3DKMT_ADAPTER_PERFDATA>() != 64)
+                {
+                    _tempFailed = true;
+                    Logger.WriteLine("GPU fallback: D3DKMT perf-data layout mismatch; temperature fallback disabled");
+                    return null;
+                }
+
+                var open = new D3DKMT_OPENADAPTERFROMLUID
+                {
+                    AdapterLuid = new LUID { LowPart = (uint)luid, HighPart = (int)(luid >> 32) }
+                };
+                if (D3DKMTOpenAdapterFromLuid(ref open) != 0 || open.hAdapter == 0)
+                {
+                    _tempFailed = true;
+                    Logger.WriteLine("GPU fallback: D3DKMT adapter open failed; temperature fallback disabled");
+                    return null;
+                }
+                hAdapter = open.hAdapter;
+
+                var perf = new D3DKMT_ADAPTER_PERFDATA { PhysicalAdapterIndex = 0 };
+                nint buffer = Marshal.AllocHGlobal(64);
+                try
+                {
+                    Marshal.StructureToPtr(perf, buffer, false);
+                    var query = new D3DKMT_QUERYADAPTERINFO
+                    {
+                        hAdapter = hAdapter,
+                        Type = KmtqAdapterPerfData,
+                        pPrivateDriverData = buffer,
+                        PrivateDriverDataSize = 64
+                    };
+                    if (D3DKMTQueryAdapterInfo(ref query) != 0)
+                    {
+                        _tempFailed = true;
+                        Logger.WriteLine("GPU fallback: D3DKMT perf-data query failed; temperature fallback disabled");
+                        return null;
+                    }
+                    perf = Marshal.PtrToStructure<D3DKMT_ADAPTER_PERFDATA>(buffer);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+
+                // 0 = the driver reports no sensor; anything beyond
+                // 150.0 C is not a plausible die temperature.
+                if (perf.Temperature == 0 || perf.Temperature > 1500) return null;
+                return (int)Math.Round(perf.Temperature / 10.0);
+            }
+            catch (Exception ex)
+            {
+                _tempFailed = true;
+                Logger.WriteLine($"GPU fallback: D3DKMT temperature unavailable ({ex.Message}); temperature fallback disabled");
+                return null;
+            }
+            finally
+            {
+                if (hAdapter != 0)
+                {
+                    var close = new D3DKMT_CLOSEADAPTER { hAdapter = hAdapter };
+                    try { D3DKMTCloseAdapter(ref close); } catch { }
+                }
+            }
+        }
+    }
+}
