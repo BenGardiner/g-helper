@@ -302,6 +302,18 @@ public class AmdGpuControl : IGpuControl
         return (temp, use, gfxPower, cpuPower, asicPower);
     }
 
+    public int? GetGpuClock()
+    {
+        if (!IsValid || !GetPMLog(out ADLPMLogDataOutput log)) return null;
+        return Sensor(log, ADLSensorType.PMLOG_CLK_GFXCLK);
+    }
+
+    public int? GetiGpuClock()
+    {
+        if (!GetPMLogiGpu(out ADLPMLogDataOutput log)) return null;
+        return Sensor(log, ADLSensorType.PMLOG_CLK_GFXCLK);
+    }
+
     public float? GetGpuPower()
     {
         if (!IsValid) return null;

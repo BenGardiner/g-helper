@@ -70,10 +70,12 @@ namespace GHelper
                 case "m1":
                     customActions[""] = Properties.Strings.VolumeDown;
                     customActions.Remove("volume_down");
+                    customActions.Remove("volume_up");
                     break;
                 case "m2":
                     customActions[""] = Properties.Strings.VolumeUp;
                     customActions.Remove("volume_up");
+                    customActions.Remove("volume_down");
                     break;
                 case "m3":
                     customActions[""] = Properties.Strings.MuteMic;
@@ -162,6 +164,7 @@ namespace GHelper
 
             labelBacklightTimeout.Text = Properties.Strings.BacklightTimeout;
             //labelBacklightTimeoutPlugged.Text = Properties.Strings.BacklightTimeoutPlugged;
+            checkAmbient.Text = Properties.Strings.AmbientBacklight;
 
             checkNoOverdrive.Text = Properties.Strings.DisableOverdrive;
             checkELMB.Text = Properties.Strings.ExtremeLowMotionBlur;
@@ -251,12 +254,18 @@ namespace GHelper
                 labelM4.Text = "FN+F12";
             }
 
+            if (AppConfig.IsProArt())
+            {
+                labelFNC.Visible = comboFNC.Visible = textFNC.Visible = false;
+                labelFNV.Text = "FN+C";
+            }
+
             if (AppConfig.MediaKeys())
             {
                 labelFNF4.Visible = comboFNF4.Visible = textFNF4.Visible = false;
             }
 
-            if (!AppConfig.IsTUF())
+            if (!AppConfig.IsFNNumpad())
             {
                 labelFNE.Visible = comboFNE.Visible = textFNE.Visible = false;
             }
@@ -444,6 +453,10 @@ namespace GHelper
             numericBacklightTime.ValueChanged += NumericBacklightTime_ValueChanged;
             numericBacklightPluggedTime.ValueChanged += NumericBacklightTime_ValueChanged;
 
+            checkAmbient.Visible = AmbientLight.IsSupported();
+            checkAmbient.Checked = AppConfig.Is("backlight_ambient");
+            checkAmbient.CheckedChanged += CheckAmbient_CheckedChanged;
+
             checkGpuApps.Checked = AppConfig.Is("kill_gpu_apps");
             checkGpuApps.CheckedChanged += CheckGpuApps_CheckedChanged;
 
@@ -476,6 +489,7 @@ namespace GHelper
             pictureHelp.Click += PictureHelp_Click;
             buttonResetBindings.Click += ButtonResetBindings_Click;
             buttonServices.Click += ButtonServices_Click;
+            buttonPurgeServices.Click += ButtonPurgeServices_Click;
 
             pictureLog.Click += PictureLog_Click;
 
@@ -831,6 +845,72 @@ namespace GHelper
                 ProcessHelper.RunAsAdmin("services");
         }
 
+        private void ButtonPurgeServices_Click(object? sender, EventArgs e)
+        {
+            if (ProcessHelper.IsUserAdministrator())
+                PurgeServices();
+            else
+                ProcessHelper.RunAsAdmin("purge-services");
+        }
+
+        // Phase-2 fork addition: one-click version of the ASUS-Free Setup guide's
+        // service purge (guide §4). Enumerates the purge-list services that are
+        // actually installed, asks for confirmation listing exactly those, then
+        // stops + disables them and reports the verified per-service result.
+        // The ATKWMIACPIIO kernel driver is not a service and is never touched;
+        // services are disabled, never deleted, so the guide's rollback applies.
+        public void PurgeServices()
+        {
+            buttonPurgeServices.Enabled = false;
+            Task.Run(() =>
+            {
+                var installed = AsusService.GetPurgeServiceStates();
+                if (IsDisposed) return;
+                Invoke(() =>
+                {
+                    if (installed.Count == 0)
+                    {
+                        MessageBox.Show("None of the ASUS services from the purge list are installed on this machine.", "Purge ASUS Services", MessageBoxButtons.OK);
+                        buttonPurgeServices.Enabled = true;
+                        return;
+                    }
+
+                    var lines = new List<string>();
+                    foreach (string name in AsusService.PurgeServices)
+                        if (installed.TryGetValue(name, out var state))
+                            lines.Add("- " + name + " (" + state.State + ", start: " + state.StartMode + ")");
+
+                    DialogResult confirm = MessageBox.Show(
+                        "Stop and disable these ASUS services?\n\n" + string.Join("\n", lines) +
+                        "\n\nThey will stay disabled until re-enabled. The ASUS kernel driver (ATKWMIACPIIO) is not touched, and this is reversible - see the ASUS-Free Setup guide's rollback section.",
+                        "Purge ASUS Services", MessageBoxButtons.YesNo);
+
+                    if (confirm != DialogResult.Yes)
+                    {
+                        buttonPurgeServices.Enabled = true;
+                        return;
+                    }
+
+                    labelServices.Text = "Purging services ...";
+                    Task.Run(() =>
+                    {
+                        var results = AsusService.PurgeAsusServices();
+                        Program.inputDispatcher?.Init();
+                        if (IsDisposed) return;
+                        BeginInvoke(delegate
+                        {
+                            var report = new List<string>();
+                            foreach (var (name, purged, detail) in results)
+                                report.Add((purged ? "OK      " : "FAILED") + "  " + name + (!purged && detail != null ? "  (" + detail + ")" : ""));
+                            MessageBox.Show("Purge results:\n\n" + string.Join("\n", report), "Purge ASUS Services", MessageBoxButtons.OK);
+                            buttonPurgeServices.Enabled = true;
+                            InitServices();
+                        });
+                    });
+                });
+            });
+        }
+
         private void CheckGpuApps_CheckedChanged(object? sender, EventArgs e)
         {
             AppConfig.Set("kill_gpu_apps", (checkGpuApps.Checked ? 1 : 0));
@@ -841,6 +921,13 @@ namespace GHelper
             AppConfig.Set("keyboard_timeout", (int)numericBacklightTime.Value);
             AppConfig.Set("keyboard_ac_timeout", (int)numericBacklightPluggedTime.Value);
             Program.inputDispatcher.InitBacklightTimer();
+        }
+
+        private void CheckAmbient_CheckedChanged(object? sender, EventArgs e)
+        {
+            AppConfig.Set("backlight_ambient", checkAmbient.Checked ? 1 : 0);
+            AmbientLight.Init();
+            if (!checkAmbient.Checked) InputDispatcher.SetBacklightAuto();
         }
 
         private void CheckXGM_CheckedChanged(object? sender, EventArgs e)

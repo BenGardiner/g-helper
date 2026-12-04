@@ -36,6 +36,7 @@ namespace GHelper
             pictureService = new PictureBox();
             labelServices = new Label();
             buttonServices = new RButton();
+            buttonPurgeServices = new RButton();
             panelBindingsHeader = new Panel();
             buttonResetBindings = new RButton();
             pictureBindings = new PictureBox();
@@ -80,6 +81,7 @@ namespace GHelper
             numericBacklightPluggedTime = new NumericUpDownWithUnit();
             numericBacklightTime = new NumericUpDownWithUnit();
             labelBacklightTimeout = new Label();
+            checkAmbient = new CheckBox();
             labelSpeed = new Label();
             comboKeyboardSpeed = new RComboBox();
             panelXGM = new Panel();
@@ -188,6 +190,7 @@ namespace GHelper
             panelServices.Controls.Add(pictureService);
             panelServices.Controls.Add(labelServices);
             panelServices.Controls.Add(buttonServices);
+            panelServices.Controls.Add(buttonPurgeServices);
             panelServices.Dock = DockStyle.Top;
             panelServices.Location = new Point(15, 1778);
             panelServices.Name = "panelServices";
@@ -230,6 +233,23 @@ namespace GHelper
             buttonServices.TabIndex = 19;
             buttonServices.Text = "Start Services";
             buttonServices.UseVisualStyleBackColor = false;
+            // 
+            // buttonPurgeServices
+            // 
+            buttonPurgeServices.Activated = false;
+            buttonPurgeServices.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            buttonPurgeServices.BackColor = SystemColors.ButtonHighlight;
+            buttonPurgeServices.BorderColor = Color.Transparent;
+            buttonPurgeServices.BorderRadius = 2;
+            buttonPurgeServices.FlatStyle = FlatStyle.Flat;
+            buttonPurgeServices.Location = new Point(445, 11);
+            buttonPurgeServices.Margin = new Padding(5, 3, 5, 3);
+            buttonPurgeServices.Name = "buttonPurgeServices";
+            buttonPurgeServices.Secondary = false;
+            buttonPurgeServices.Size = new Size(256, 53);
+            buttonPurgeServices.TabIndex = 22;
+            buttonPurgeServices.Text = "Purge ASUS Services";
+            buttonPurgeServices.UseVisualStyleBackColor = false;
             // 
             // panelBindingsHeader
             // 
@@ -760,6 +780,7 @@ namespace GHelper
             panelBacklightExtra.Controls.Add(numericBacklightPluggedTime);
             panelBacklightExtra.Controls.Add(numericBacklightTime);
             panelBacklightExtra.Controls.Add(labelBacklightTimeout);
+            panelBacklightExtra.Controls.Add(checkAmbient);
             panelBacklightExtra.Controls.Add(labelSpeed);
             panelBacklightExtra.Controls.Add(comboKeyboardSpeed);
             panelBacklightExtra.Dock = DockStyle.Top;
@@ -802,6 +823,19 @@ namespace GHelper
             labelBacklightTimeout.Size = new Size(613, 47);
             labelBacklightTimeout.TabIndex = 46;
             labelBacklightTimeout.Text = "Timeout when plugged / on battery";
+            // 
+            // checkAmbient
+            // 
+            checkAmbient.AutoSize = true;
+            checkAmbient.Location = new Point(22, 116);
+            checkAmbient.Margin = new Padding(5, 3, 5, 3);
+            checkAmbient.Name = "checkAmbient";
+            checkAmbient.Padding = new Padding(3);
+            checkAmbient.Size = new Size(917, 42);
+            checkAmbient.TabIndex = 3;
+            checkAmbient.Text = "Ambient light sensor";
+            checkAmbient.UseVisualStyleBackColor = true;
+            checkAmbient.Visible = false;
             // 
             // labelSpeed
             // 
@@ -1779,6 +1813,7 @@ namespace GHelper
         #endregion
         private Panel panelServices;
         private RButton buttonServices;
+        private RButton buttonPurgeServices;
         private Label labelServices;
         private Panel panelBindingsHeader;
         private RButton buttonResetBindings;
@@ -1818,6 +1853,7 @@ namespace GHelper
         private NumericUpDownWithUnit numericBacklightPluggedTime;
         private NumericUpDownWithUnit numericBacklightTime;
         private Label labelBacklightTimeout;
+        private CheckBox checkAmbient;
         private Label labelSpeed;
         private RComboBox comboKeyboardSpeed;
         private Panel panelXGM;
