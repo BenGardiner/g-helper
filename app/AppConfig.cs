@@ -10,6 +10,16 @@ public static class AppConfig
 
     private static string configFile;
     private static string fallbackConfigFile;
+    private static bool portableConfig;
+
+    // The folder this session reads and writes its config in: the directory
+    // of the resolved config file. With a data-folder hand-off (DataFolder)
+    // this is the calling user's folder, not this process account's.
+    public static string DataFolderPath => Path.GetDirectoryName(configFile);
+
+    // True when the config lives next to the exe (portable layout). That file
+    // is already shared by every account, so relaunches need no hand-off.
+    public static bool IsPortableConfig => portableConfig;
 
     private static Dictionary<string, object> config = new Dictionary<string, object>();
     private static System.Timers.Timer timer = new System.Timers.Timer(2000) { AutoReset = false };
@@ -32,9 +42,21 @@ public static class AppConfig
 
         fallbackConfigFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GHelper", configName);
 
-        configFile = File.Exists(startupConfig) ? startupConfig
-        : ProcessHelper.IsRunningAsSystem() && File.Exists(fallbackConfigFile) ? fallbackConfigFile
-        : Path.Combine(appPath, configName);
+        // Config hand-off (fork addition): when the relaunch that started
+        // this process carried the calling user's data folder, it wins over
+        // every local rule - the elevated instance must keep using the
+        // caller's config for its whole session, not the admin profile's.
+        if (DataFolder.Override is not null)
+        {
+            configFile = Path.Combine(DataFolder.Override, configName);
+        }
+        else
+        {
+            configFile = File.Exists(startupConfig) ? startupConfig
+            : ProcessHelper.IsRunningAsSystem() && File.Exists(fallbackConfigFile) ? fallbackConfigFile
+            : Path.Combine(appPath, configName);
+            portableConfig = File.Exists(startupConfig);
+        }
 
         Directory.CreateDirectory(Path.GetDirectoryName(configFile));
 
