@@ -1,4 +1,5 @@
 using GHelper.Helpers;
+using GHelper.Mode;
 using System.Runtime.InteropServices;
 using static GHelper.Gpu.AMD.Adl2.NativeMethods;
 
@@ -199,17 +200,141 @@ public class AmdGpuControl : IGpuControl
         return sensor.Supported != 0 ? sensor.Value : null;
     }
 
+    // --- SMU PM-table telemetry (Adrenalin-free) ---
+    // On Strix Halo the SMU PM table carries GFX temperature at a proven
+    // offset and GFX activity (idx 157, a 0-1 fraction identified on
+    // hardware), read through the PawnIO RyzenSMU path that ModeControl
+    // already uses for CPU power limits. The SMU read is slow (mailbox
+    // update + sleeps), so it is cached for 2 s and the ADL comparison
+    // line is logged at most every 10 s: the log line pairs the SMU GFX
+    // fields (incl. raw 339, settled as GFX voltage, and 341, ruled out
+    // as activity) with the ADL values of the same moment.
+    private PawnIO.GfxTelemetry? _smuGfx;
+    private long _smuGfxTime = -SmuCacheMs;
+    private long _smuLogTime = -SmuLogMs;
+    private bool _wddmLoadLogged;
+    private bool _wddmTempLogged;
+    private bool _smuAbsentLogged;
+    private const int SmuCacheMs = 2000;
+    private const int SmuLogMs = 10000;
+
+    private PawnIO.GfxTelemetry? GetSmuGfx()
+    {
+        if (Environment.TickCount64 - _smuGfxTime >= SmuCacheMs)
+        {
+            _smuGfxTime = Environment.TickCount64;
+            try
+            {
+                // An absent SMU tier used to be invisible (a null
+                // service silently skipped it, which hid a missing or
+                // non-serving PawnIO behind a blank GPU temperature).
+                // Say so once per session, whichever way it is absent.
+                var smuService = ModeControl.GetSmuService();
+                if (smuService is null)
+                {
+                    if (!_smuAbsentLogged)
+                    {
+                        _smuAbsentLogged = true;
+                        Logger.WriteLine("SMU-GFX: SMU service unavailable (PawnIO not serving); SMU temperature tier skipped");
+                    }
+                    _smuGfx = null;
+                }
+                else
+                {
+                    _smuGfx = smuService.GetGfxTelemetry();
+                    if (_smuGfx is null && !_smuAbsentLogged)
+                    {
+                        _smuAbsentLogged = true;
+                        Logger.WriteLine("SMU-GFX: SMU service present but no GFX telemetry returned");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.WriteLine("SMU-GFX error: " + ex.Message);
+                _smuGfx = null;
+            }
+        }
+        return _smuGfx;
+    }
+
     public (int? temp, int? use, int? gfxPower, int? cpuPower, int? asicPower) GetiGpuSensors()
     {
-        if (!GetPMLogiGpu(out ADLPMLogDataOutput log)) return default;
+        int? adlTemp = null, use = null, gfxPower = null, cpuPower = null, asicPower = null;
+        if (GetPMLogiGpu(out ADLPMLogDataOutput log))
+        {
+            adlTemp = Sensor(log, ADLSensorType.PMLOG_TEMPERATURE_EDGE)
+                    ?? Sensor(log, ADLSensorType.PMLOG_TEMPERATURE_GFX)
+                    ?? Sensor(log, ADLSensorType.PMLOG_TEMPERATURE_SOC);
+            use = Sensor(log, ADLSensorType.PMLOG_INFO_ACTIVITY_GFX);
+            gfxPower = Sensor(log, ADLSensorType.PMLOG_GFX_POWER);
+            cpuPower = Sensor(log, ADLSensorType.PMLOG_CPU_POWER);
+            asicPower = Sensor(log, ADLSensorType.PMLOG_ASIC_POWER);
+        }
 
-        return (Sensor(log, ADLSensorType.PMLOG_TEMPERATURE_EDGE)
-                ?? Sensor(log, ADLSensorType.PMLOG_TEMPERATURE_GFX)
-                ?? Sensor(log, ADLSensorType.PMLOG_TEMPERATURE_SOC),
-                Sensor(log, ADLSensorType.PMLOG_INFO_ACTIVITY_GFX),
-                Sensor(log, ADLSensorType.PMLOG_GFX_POWER),
-                Sensor(log, ADLSensorType.PMLOG_CPU_POWER),
-                Sensor(log, ADLSensorType.PMLOG_ASIC_POWER));
+        int? temp = adlTemp;
+        PawnIO.GfxTelemetry? smu = GetSmuGfx();
+        if (smu is not null)
+        {
+            if (Environment.TickCount64 - _smuLogTime >= SmuLogMs)
+            {
+                _smuLogTime = Environment.TickCount64;
+                Logger.WriteLine($"SMU-GFX ver=0x{smu.TableVersion:X6} temp={smu.GfxTemp:F1} clk={smu.GfxClock:F0} f339={smu.Field339:F3} f341={smu.Field341:F3} f157={smu.GfxActivity:F3} | ADL temp={adlTemp} act={use} gfxPwr={gfxPower}");
+            }
+            // GFX temperature offset is proven (RyzenAdj + ZenMaster);
+            // prefer SMU so the reading survives without Adrenalin.
+            if (smu.GfxTemp is > 5 and < 125)
+            {
+                temp = (int)Math.Round(smu.GfxTemp);
+                // GFX activity lives at idx 157 as a 0-1 fraction
+                // (identified on hardware against ADL activity and the
+                // Task Manager GPU counters). Only trust it alongside a
+                // plausible temperature from the same read, and only as
+                // a middle tier: ADL activity still wins when present.
+                if (use is null && smu.GfxActivity is >= 0 and <= 1)
+                    use = (int)Math.Round(smu.GfxActivity * 100);
+            }
+        }
+
+        // Task Manager-path fallback (WDDM channel): the last tier, when
+        // ADL (and, for load, the SMU activity field) provide nothing —
+        // the PawnIO device needs an elevated process, and ADL dies with
+        // the Adrenalin uninstall — the PDH GPU Engine counters and
+        // D3DKMT adapter perf data that Task Manager reads still work
+        // unelevated. Best-effort: the fallback returns null when its
+        // source is unavailable.
+        if (use is null)
+        {
+            use = WddmGpuFallback.GetLoadPercent();
+            if (use is not null && !_wddmLoadLogged)
+            {
+                _wddmLoadLogged = true;
+                Logger.WriteLine("GPU fallback: load from PDH GPU Engine counters (Task Manager path)");
+            }
+        }
+        if (temp is null)
+        {
+            temp = WddmGpuFallback.GetTemperatureC();
+            if (temp is not null && !_wddmTempLogged)
+            {
+                _wddmTempLogged = true;
+                Logger.WriteLine($"GPU fallback: temperature from D3DKMT adapter perf data (Task Manager path): {temp}");
+            }
+        }
+
+        return (temp, use, gfxPower, cpuPower, asicPower);
+    }
+
+    public int? GetGpuClock()
+    {
+        if (!IsValid || !GetPMLog(out ADLPMLogDataOutput log)) return null;
+        return Sensor(log, ADLSensorType.PMLOG_CLK_GFXCLK);
+    }
+
+    public int? GetiGpuClock()
+    {
+        if (!GetPMLogiGpu(out ADLPMLogDataOutput log)) return null;
+        return Sensor(log, ADLSensorType.PMLOG_CLK_GFXCLK);
     }
 
     public float? GetGpuPower()
