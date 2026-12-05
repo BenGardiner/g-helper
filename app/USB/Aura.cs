@@ -65,6 +65,7 @@ namespace GHelper.USB
         AUDIO = 26,
         AUDIOPULSE = 27,
         CUSTOM = 28,
+        SYNTHWAVE = 29,
     }
 
     public enum AuraSpeed : int
@@ -209,6 +210,7 @@ namespace GHelper.USB
             modes[AuraMode.GPUMODE] = "GPU Mode";
             modes[AuraMode.AMBIENT] = "Ambient";
             modes[AuraMode.BATTERY] = "Battery";
+            modes[AuraMode.SYNTHWAVE] = "Synthwave";
             modes[AuraMode.AUDIO] = "Audio Spectrum";
             modes[AuraMode.AUDIOPULSE] = "Audio Pulse";
 
@@ -297,6 +299,10 @@ namespace GHelper.USB
             else if (Mode == AuraMode.AMBIENT)
             {
                 CustomRGB.ApplyAmbient();
+            }
+            else if (Mode == AuraMode.SYNTHWAVE)
+            {
+                CustomRGB.ApplySynthwave();
             }
         }
 
@@ -993,6 +999,14 @@ namespace GHelper.USB
                 return;
             }
 
+            if (Mode == AuraMode.SYNTHWAVE)
+            {
+                CustomRGB.ApplySynthwave(true);
+                timer.Interval = AppConfig.Get("aura_refresh", AppConfig.IsStrix() ? 100 : 300);
+                timer.Start();
+                return;
+            }
+
             if (Mode == AuraMode.GRADIENT)
             {
                 CustomRGB.ApplyGradient();
@@ -1285,6 +1299,73 @@ namespace GHelper.USB
                 PeripheralsProvider.StreamKeyboardColor(color);
                 AsusHid.Write(new List<byte[]> { AuraMessage(AuraMode.AuraStatic, color, color, 0xeb), MESSAGE_APPLY, MESSAGE_SET }, "Aura", AsusHid.MAIN_AURA_PIDS);
                 if (isACPI) Program.acpi.TUFKeyboardRGB(AuraMode.AuraStatic, color, 0xeb);
+            }
+
+            // Synthwave: a fill frontier sweeps the keyboard in layout order
+            // (packetZone order — the order ApplyDirect's zone path walks the
+            // LEDs). One phase paints every LED electric blue, the next one
+            // paints them hot red, alternating indefinitely. The zone under
+            // the frontier fades from the previous phase's colour to the
+            // target colour as the frontier crosses it; zones behind the
+            // frontier are solid target, zones ahead keep the previous
+            // colour. Frames go through the shared zone path (ApplyDirect),
+            // so on keyboards without a per-key map the sweep collapses to
+            // zones exactly like the other full-frame modes.
+            static readonly Color colorSynthwaveBlue = Color.FromArgb(0, 119, 255);
+            static readonly Color colorSynthwaveRed = Color.FromArgb(255, 23, 68);
+
+            const int synthwaveSweepMs = 4000;
+
+            static double synthwaveFrontier = 0;
+            static bool synthwaveToBlue = true;
+
+            public static void ApplySynthwave(bool init = false)
+            {
+                if (!backlight || sessionLock) return;
+
+                if (init)
+                {
+                    synthwaveFrontier = 0;
+                    synthwaveToBlue = true;
+                }
+
+                Color target = synthwaveToBlue ? colorSynthwaveBlue : colorSynthwaveRed;
+                Color previous = synthwaveToBlue ? colorSynthwaveRed : colorSynthwaveBlue;
+
+                double[] progress = new double[AURA_ZONES];
+                int[] totals = new int[AURA_ZONES];
+
+                for (int i = 0; i < packetZone.Length; i++)
+                {
+                    int zone = packetZone[i];
+                    totals[zone]++;
+                    progress[zone] += Math.Clamp(synthwaveFrontier - i, 0, 1);
+                }
+
+                Color[] colors = new Color[AURA_ZONES];
+                for (int z = 0; z < AURA_ZONES; z++)
+                    colors[z] = totals[z] > 0
+                        ? ColorUtils.GetWeightedAverage(previous, target, (float)(progress[z] / totals[z]))
+                        : target;
+
+                ApplyDirect(colors, init);
+
+                if (init) return;
+
+                double speedFactor = Speed switch
+                {
+                    AuraSpeed.Slow => 0.5,
+                    AuraSpeed.Fast => 2.0,
+                    _ => 1.0,
+                };
+
+                synthwaveFrontier += LED_COUNT * timer.Interval * speedFactor / synthwaveSweepMs;
+
+                if (synthwaveFrontier >= LED_COUNT)
+                {
+                    synthwaveFrontier = 0;
+                    synthwaveToBlue = !synthwaveToBlue;
+                }
             }
 
             public static void ApplyAmbient(bool init = false)
