@@ -453,21 +453,7 @@ namespace GHelper.USB
         {
             if (isACPI) Program.acpi.TUFKeyboardBrightness(brightness, log);
             if (AppConfig.IsAlly()) AsusHid.SetFeatureAura([AsusHid.AURA_ID, 0xBA, 0xC5, 0xC4, (byte)brightness]);
-            // The keyboard brightness command goes to the keyboard
-            // devices only. Unscoped, WriteInput delivers it to
-            // every ALL_PIDS device declaring the 0x5A vendor pipe
-            // — including the rear light controller (0x18C6), whose
-            // interface-0 col01 declares that same pipe — so the
-            // keyboard backlight timeout's brightness-0 (and the
-            // lid/sleep brightness paths, which share this method)
-            // blanked the rear strip while the rear Synthwave wipe
-            // was running on it (owner report, 2026-12-05), and the
-            // activity restore lit it again: an all-black flicker
-            // on a foreign writer's schedule. S17 excepted: there
-            // 0x18C6 IS the main keyboard device (see
-            // AsusHid.FindHidStream), so the unscoped set stays.
-            else AsusHid.WriteInput([AsusHid.INPUT_ID, 0xBA, 0xC5, 0xC4, (byte)brightness], log,
-                AppConfig.IsS17() ? null : AsusHid.MAIN_AURA_PIDS);
+            else AsusHid.WriteInput([AsusHid.INPUT_ID, 0xBA, 0xC5, 0xC4, (byte)brightness], log);
         }
 
         static byte[] AuraPowerMessage(AuraPower flags)
@@ -984,9 +970,12 @@ namespace GHelper.USB
         // the full step interval (10 ms ticks), where the badge
         // wipe switches hard — the port applies the fader model
         // to the wipe's frontier lamp, so each lamp ramps to its
-        // phase colour over the full ~2.25 s step and the fill
+        // phase colour over the full ~3.4 s step and the fill
         // edge is a moving gradient, not a jump. One full
-        // blue+red cycle takes ~49.5 s at Normal speed. The rear
+        // blue+red cycle takes ~74.8 s at Normal speed (retimed
+        // in PR #30 to the owner's ~75 s target; the wipe's own
+        // header in RearLampArray.cs carries the full timing
+        // chain). The rear
         // controller's Aura face declares itself single-zone
         // (probe Type 0x04), but the same controller's LampArray
         // interface (USB interface 1) enumerates the strip lamp
@@ -1072,8 +1061,9 @@ namespace GHelper.USB
                 // fade state is one that gets displayed (the
                 // blink1 model's 10 ms tick computed five states
                 // per frame here, four of them undisplayable).
-                // The speed setting scales the ~49.5 s cycle
-                // (Slow: ~99 s, Fast: ~24.75 s). Frames are written
+                // The speed setting scales the ~74.8 s cycle
+                // (Slow: ~149.6 s, Fast: ~37.4 s; retimed in
+                // PR #30 to the owner's ~75 s target). Frames are written
                 // every tick because the frontier lamp's colour
                 // changes continuously while it fades; SetLamps
                 // batches per-lamp changes, so an idle strip costs
@@ -1102,11 +1092,15 @@ namespace GHelper.USB
             // starts from a non-black colour, and the first frame
             // is emitted only after the first Advance() — so an
             // all-zero frame can only be un-advanced initial
-            // state leaking out. (The black flicker the owner
-            // reported had a second, foreign source — the
-            // keyboard brightness command reaching the rear
-            // controller over the shared 0x5A vendor pipe; see
-            // DirectBrightness, which no longer addresses it.)
+            // state leaking out. (This start frame was the
+            // all-black flicker the owner reported, fixed in
+            // PR #29. The keyboard backlight timeout blanking
+            // the strip alongside the keyboard is NOT a flicker
+            // source: the timeout blanks all lights by design,
+            // the rear controller included — the owner stated
+            // this explicitly, 2026-12-05, and PR #31 restored
+            // the unscoped brightness delivery PR #29 had
+            // narrowed.)
             bool anyLit = false;
             foreach (var c in frame)
                 if (c.R != 0 || c.G != 0 || c.B != 0) { anyLit = true; break; }
