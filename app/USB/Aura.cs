@@ -233,6 +233,7 @@ namespace GHelper.USB
             { AuraMode.AuraColorCycle, Properties.Strings.AuraColorCycle },
             { AuraMode.AuraRainbow, Properties.Strings.AuraRainbow },
             { AuraMode.AuraStrobe, Properties.Strings.AuraStrobe },
+            { AuraMode.SYNTHWAVE, "Synthwave" },
         };
 
         public static Dictionary<AuraMode, string> GetRearModes()
@@ -935,6 +936,14 @@ namespace GHelper.USB
             RearMode = (AuraMode)AppConfig.Get("rear_mode");
             SetRearColor(AppConfig.Get("rear_color"));
 
+            if (RearMode == AuraMode.SYNTHWAVE)
+            {
+                StartRearSynthwave();
+                return;
+            }
+
+            StopRearSynthwave();
+
             int _speed = (Speed == AuraSpeed.Normal) ? 0xeb : (Speed == AuraSpeed.Fast) ? 0xf5 : 0xe1;
             if (RearMode == AuraMode.Off)
             {
@@ -942,6 +951,100 @@ namespace GHelper.USB
                 return;
             }
             AsusHid.Write(new List<byte[]> { AuraMessage(RearMode, RearColor, RearColor, _speed), MESSAGE_SET, MESSAGE_APPLY }, "Rear", AsusHid.REAR_LIGHT_PIDS);
+        }
+
+        // Rear Synthwave: a software-animated rear mode. The rear
+        // controller declares itself single-zone (Aura probe Type 0x04,
+        // no region flags), so the strip cannot be addressed per
+        // segment from the host — its animated hardware modes sweep
+        // the segments in firmware. The chase is therefore rendered
+        // in time instead of space: the whole strip crossfades
+        // between the synthwave pair, the mix following the same fill
+        // frontier the keyboard version sweeps across its zones, so
+        // the active fill point still fades in — it just fades in
+        // across the whole strip at once.
+        static readonly Color colorRearSynthwaveBlue = Color.FromArgb(0, 119, 255);
+        static readonly Color colorRearSynthwaveRed = Color.FromArgb(255, 23, 68);
+
+        const int rearSynthwaveSweepMs = 4000;
+        const int rearSynthwaveIntervalMs = 50;
+
+        static System.Timers.Timer? rearTimer;
+        static readonly object rearSynthwaveLock = new();
+        static bool rearSynthwaveActive = false;
+        static bool rearSynthwaveToBlue = true;
+        static double rearSynthwaveProgress = 0;
+        static Color rearSynthwaveColor = Color.Empty;
+
+        static void StartRearSynthwave()
+        {
+            lock (rearSynthwaveLock)
+            {
+                if (rearSynthwaveActive) return; // already running: keep the chase continuous
+                rearSynthwaveActive = true;
+                rearSynthwaveToBlue = true;
+                rearSynthwaveProgress = 0;
+                rearSynthwaveColor = Color.Empty;
+            }
+
+            WriteRearSynthwaveFrame();
+
+            if (rearTimer is null)
+            {
+                rearTimer = new System.Timers.Timer(rearSynthwaveIntervalMs);
+                rearTimer.Elapsed += RearSynthwave_Elapsed;
+            }
+            rearTimer.Interval = rearSynthwaveIntervalMs;
+            rearTimer.Start();
+        }
+
+        public static void StopRearSynthwave()
+        {
+            lock (rearSynthwaveLock) rearSynthwaveActive = false;
+            rearTimer?.Stop();
+        }
+
+        private static void RearSynthwave_Elapsed(object? sender, System.Timers.ElapsedEventArgs e)
+        {
+            double speedFactor = Speed switch
+            {
+                AuraSpeed.Slow => 0.5,
+                AuraSpeed.Fast => 2.0,
+                _ => 1.0,
+            };
+
+            lock (rearSynthwaveLock)
+            {
+                if (!rearSynthwaveActive) return;
+
+                rearSynthwaveProgress += rearSynthwaveIntervalMs * speedFactor / rearSynthwaveSweepMs;
+                if (rearSynthwaveProgress >= 1)
+                {
+                    rearSynthwaveProgress = 0;
+                    rearSynthwaveToBlue = !rearSynthwaveToBlue;
+                }
+            }
+
+            if (sessionLock) return;
+
+            WriteRearSynthwaveFrame();
+        }
+
+        static void WriteRearSynthwaveFrame()
+        {
+            Color color;
+            lock (rearSynthwaveLock)
+            {
+                if (!rearSynthwaveActive) return;
+                Color target = rearSynthwaveToBlue ? colorRearSynthwaveBlue : colorRearSynthwaveRed;
+                Color previous = rearSynthwaveToBlue ? colorRearSynthwaveRed : colorRearSynthwaveBlue;
+                color = ColorUtils.GetWeightedAverage(previous, target, (float)rearSynthwaveProgress);
+                if (color == rearSynthwaveColor) return;
+                rearSynthwaveColor = color;
+            }
+
+            int _speed = (Speed == AuraSpeed.Normal) ? 0xeb : (Speed == AuraSpeed.Fast) ? 0xf5 : 0xe1;
+            AsusHid.Write(new List<byte[]> { AuraMessage(AuraMode.AuraStatic, color, color, _speed), MESSAGE_SET, MESSAGE_APPLY }, "Rear", AsusHid.REAR_LIGHT_PIDS);
         }
 
         public static void ApplyAura()

@@ -1267,9 +1267,10 @@ namespace GHelper
         private void ComboRearLight_SelectedValueChanged(object? sender, EventArgs e)
         {
             AppConfig.Set("rear_mode", (int)comboRearLight.SelectedValue);
-            // No colour to pick while the light is off; the stored colour
+            // No colour to pick while the light is off or in Synthwave
+            // (which uses its own fixed colour pair); the stored colour
             // is kept, so turning it back on restores the last colour.
-            buttonRearColor.Enabled = (int)comboRearLight.SelectedValue != (int)AuraMode.Off;
+            buttonRearColor.Enabled = (int)comboRearLight.SelectedValue != (int)AuraMode.Off && (int)comboRearLight.SelectedValue != (int)AuraMode.SYNTHWAVE;
             SetRearLight();
         }
 
@@ -1291,7 +1292,7 @@ namespace GHelper
             buttonRearColor.Click += ButtonRearColor_Click;
 
             buttonRearColor.SwatchColor = Aura.RearColor;
-            buttonRearColor.Enabled = Aura.RearMode != AuraMode.Off;
+            buttonRearColor.Enabled = Aura.RearMode != AuraMode.Off && Aura.RearMode != AuraMode.SYNTHWAVE;
             panelRearLight.Visible = true;
         }
 
