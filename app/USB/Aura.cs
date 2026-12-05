@@ -954,52 +954,57 @@ namespace GHelper.USB
         }
 
         // Rear Synthwave: a software-animated rear mode, ported
-        // from the owner's NorthSec badge workshop installation
-        // (BenGardiner/nsec-badge, branch workshop_badge): the mode
-        // his commit d2276bac set as the badge default,
-        // FX_MODE_CHASE_BLACKOUT_RAINBOW at SUPER_SLOW_SPEED, with
-        // its chase()/color_wheel() math carried over unchanged
-        // (RearSynthwaveChase in RearLampArray.cs). A two-lamp
-        // black head travels the strip once per 5 s cycle, painting
-        // a rainbow gradient behind itself; the gradient rotates on
-        // every pass and there is no fade and no pause between
-        // passes. The rear controller's Aura face declares itself
-        // single-zone (probe Type 0x04), but the same controller's
-        // LampArray interface (USB interface 1) enumerates the
-        // strip lamp by lamp — 11 lamps on the Flow Z13 — so where
-        // that interface is present (RearLampArray) the chase runs
-        // spatially, sweeping UP the slash: the head starts at the
-        // strip's lower end (lamp 10) and fills toward the upper
-        // end (lamp 0), the same direction on every pass. Where it
-        // is absent, the mode falls back to the same step sequence
-        // in time instead of space: the whole strip takes the
-        // colour the frontier is painting at each step (the black
-        // head is a spatial feature and has no whole-strip
-        // analogue).
+        // from the owner's NorthSec badge code (BenGardiner/
+        // nsec-badge, branch workshop_badge_2019): the mode his
+        // commit 9a274b4a ("set aesthetic LED pattern defaults")
+        // stored as the badge default, FX_MODE_COLOR_WIPE at
+        // SUPER_SLOW_SPEED (50000), with its color_wipe() math
+        // carried over (RearSynthwaveWipe in RearLampArray.cs).
+        // BLUE fills the strip one lamp per step, then RED fills
+        // it again in the same direction — colors[2] GREEN is
+        // never read by the mode and is excluded per the owner's
+        // ruling. The frontier fade is cross-checked from the
+        // owner's Tomu code (BenGardiner/blink1mk3, branch
+        // for_tomu_fume_exxtractor): its rgbfader interpolates
+        // every colour change linearly in 100x fixed point over
+        // the full step interval (10 ms ticks), where the badge
+        // wipe switches hard — the port applies the fader model
+        // to the wipe's frontier lamp, so each lamp ramps to its
+        // phase colour over the full ~2.27 s step and the fill
+        // edge is a moving gradient, not a jump. One full
+        // blue+red cycle takes ~50 s at Normal speed. The rear
+        // controller's Aura face declares itself single-zone
+        // (probe Type 0x04), but the same controller's LampArray
+        // interface (USB interface 1) enumerates the strip lamp
+        // by lamp — 11 lamps on the Flow Z13 — so where that
+        // interface is present (RearLampArray) the wipe runs
+        // spatially, sweeping UP the slash: the fill starts at
+        // the strip's lower end (lamp 10) and climbs toward the
+        // upper end (lamp 0), the same direction on every pass.
+        // Where it is absent, the mode falls back to the same
+        // sequence in time instead of space: the whole strip
+        // follows the frontier lamp's fading colour.
         const int rearSynthwaveIntervalMs = 50;
 
         static System.Timers.Timer? rearTimer;
         static readonly object rearSynthwaveLock = new();
         static bool rearSynthwaveActive = false;
-        static RearSynthwaveChase? rearSynthwaveChase;
-        static double rearSynthwaveAccumMs = 0;
+        static RearSynthwaveWipe? rearSynthwaveWipe;
         static Color rearSynthwaveColor = Color.Empty;
 
         static void StartRearSynthwave()
         {
             lock (rearSynthwaveLock)
             {
-                if (rearSynthwaveActive) return; // already running: keep the chase continuous
+                if (rearSynthwaveActive) return; // already running: keep the wipe continuous
                 rearSynthwaveActive = true;
-                // The chase geometry comes from the strip itself
+                // The wipe geometry comes from the strip itself
                 // where the LampArray face is present; the temporal
                 // fallback assumes the Z13's measured 11-lamp strip.
-                rearSynthwaveChase = RearLampArray.Available
-                    ? new RearSynthwaveChase(RearLampArray.LampCount, RearLampArray.UpOrder)
-                    : new RearSynthwaveChase(11, null);
-                rearSynthwaveAccumMs = 0;
+                rearSynthwaveWipe = RearLampArray.Available
+                    ? new RearSynthwaveWipe(RearLampArray.LampCount, RearLampArray.UpOrder)
+                    : new RearSynthwaveWipe(11, null);
                 rearSynthwaveColor = Color.Empty;
-                rearSynthwaveChase.Step();
             }
 
             WriteRearSynthwaveFrame();
@@ -1018,7 +1023,7 @@ namespace GHelper.USB
             lock (rearSynthwaveLock)
             {
                 rearSynthwaveActive = false;
-                rearSynthwaveChase = null;
+                rearSynthwaveWipe = null;
             }
             rearTimer?.Stop();
             // Hand the strip back to firmware control; the caller
@@ -1036,25 +1041,23 @@ namespace GHelper.USB
                 _ => 1.0,
             };
 
-            bool stepped = false;
             lock (rearSynthwaveLock)
             {
-                if (!rearSynthwaveActive || rearSynthwaveChase is null) return;
+                if (!rearSynthwaveActive || rearSynthwaveWipe is null) return;
 
-                // The badge service loop runs one chase step per
-                // speed/length interval; the 50 ms timer only
-                // quantises when a step falls due. The speed setting
-                // scales the 5 s cycle (Slow: 10 s, Fast: 2.5 s).
-                rearSynthwaveAccumMs += rearSynthwaveIntervalMs * speedFactor;
-                while (rearSynthwaveAccumMs >= rearSynthwaveChase.StepMs)
-                {
-                    rearSynthwaveAccumMs -= rearSynthwaveChase.StepMs;
-                    rearSynthwaveChase.Step();
-                    stepped = true;
-                }
+                // The wipe consumes time in 10 ms fader ticks
+                // (the blink1 led_update_millis); the 50 ms timer
+                // only quantises how often Advance() is called.
+                // The speed setting scales the ~50 s cycle
+                // (Slow: ~100 s, Fast: ~25 s). Frames are written
+                // every tick batch because the frontier lamp's
+                // colour changes continuously while it fades;
+                // SetLamps batches per-lamp changes, so an idle
+                // strip costs no writes.
+                rearSynthwaveWipe.Advance(rearSynthwaveIntervalMs * speedFactor);
             }
 
-            if (!stepped || sessionLock) return;
+            if (sessionLock) return;
 
             WriteRearSynthwaveFrame();
         }
@@ -1065,9 +1068,9 @@ namespace GHelper.USB
             Color paint;
             lock (rearSynthwaveLock)
             {
-                if (!rearSynthwaveActive || rearSynthwaveChase is null) return;
-                frame = rearSynthwaveChase.Frame;
-                paint = rearSynthwaveChase.CurrentPaint;
+                if (!rearSynthwaveActive || rearSynthwaveWipe is null) return;
+                frame = rearSynthwaveWipe.Frame;
+                paint = rearSynthwaveWipe.CurrentPaint;
             }
 
             if (RearLampArray.Available)
