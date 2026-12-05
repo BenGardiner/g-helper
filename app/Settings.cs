@@ -1227,7 +1227,11 @@ namespace GHelper
             colorDlg.ColorChanged += c =>
             {
                 AppConfig.Set(colorField, c.ToArgb());
-                SetAura();
+                // Rear colour changes apply the rear light only, so they
+                // take effect even when the keyboard is in an animated mode
+                // that makes ApplyAura return early without touching the rear.
+                if (colorField == "rear_color") SetRearLight();
+                else SetAura();
             };
             colorDlg.ShowDialog(this);
         }
@@ -1263,7 +1267,10 @@ namespace GHelper
         private void ComboRearLight_SelectedValueChanged(object? sender, EventArgs e)
         {
             AppConfig.Set("rear_mode", (int)comboRearLight.SelectedValue);
-            SetAura();
+            // No colour to pick while the light is off; the stored colour
+            // is kept, so turning it back on restores the last colour.
+            buttonRearColor.Enabled = (int)comboRearLight.SelectedValue != (int)AuraMode.Off;
+            SetRearLight();
         }
 
         public void InitRearLight()
@@ -1284,6 +1291,7 @@ namespace GHelper
             buttonRearColor.Click += ButtonRearColor_Click;
 
             buttonRearColor.SwatchColor = Aura.RearColor;
+            buttonRearColor.Enabled = Aura.RearMode != AuraMode.Off;
             panelRearLight.Visible = true;
         }
 
@@ -1325,6 +1333,20 @@ namespace GHelper
             Task.Run(() =>
             {
                 Aura.ApplyAura();
+                VisualiseAura();
+            });
+        }
+
+        // Rear light only (used by the rear mode combo and rear colour
+        // picker). Unlike SetAura, this applies the rear light directly,
+        // so "Off" (and any rear change) takes effect even when the
+        // keyboard is in an animated / audio / Dynamic-Lighting mode,
+        // where ApplyAura returns early without touching the rear light.
+        public void SetRearLight()
+        {
+            Task.Run(() =>
+            {
+                Aura.ApplyRearLight();
                 VisualiseAura();
             });
         }

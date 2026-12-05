@@ -27,9 +27,13 @@ namespace GHelper.Gpu.AMD;
 //
 // Everything here is best-effort: any failure (counter set missing,
 // access denied — a restricted account on NFORM was denied the GPU
-// Engine counters — driver without perf data, implausible value)
-// disables that source for the rest of the session with at most one
-// log line, and the getters return null instead of throwing.
+// Engine counters — driver without perf data, implausible value) is
+// logged at most once, and the getters return null instead of
+// throwing. Adapter resolution and D3DKMT enumeration failures are
+// NOT latched: both are retried on a slow cadence, because a failed
+// enumeration at startup (seen on the main Z13 after the Adrenalin
+// uninstall, where ADL was already dead) must not silently disable
+// the last remaining temperature source for the whole session.
 internal static class WddmGpuFallback
 {
     private static readonly object Lock = new();
@@ -43,41 +47,75 @@ internal static class WddmGpuFallback
     // sources. Resolution order: the only D3DKMT adapter; else the
     // first D3DKMT adapter that also owns PDH engine instances; else,
     // when D3DKMT enumeration fails entirely, a lone PDH adapter.
+    //
+    // A failed resolution is NOT latched (the original code latched
+    // the first failure for the whole session, silently: no log line,
+    // no readings, no recovery). Resolution is retried at most once
+    // per ResolveRetryMs; the failure is logged once per session with
+    // the counts that produced it, and a success after a failure is
+    // logged once as well.
     // ------------------------------------------------------------------
+    private const int ResolveRetryMs = 30000;
+
     private static bool _adapterResolved;
     private static ulong? _targetLuid;
+    private static long _resolveAttemptTime = -ResolveRetryMs;
+    private static bool _resolveFailureLogged;
+    private static bool _resolveFailedBefore;
 
     private static ulong? TargetLuid()
     {
         if (_adapterResolved) return _targetLuid;
-        _adapterResolved = true;
+
+        long now = Environment.TickCount64;
+        if (now - _resolveAttemptTime < ResolveRetryMs) return null;
+        _resolveAttemptTime = now;
 
         List<ulong> adapters = Kmt.EnumAdapterLuids();
+        int pdhCount = 0;
         if (adapters.Count == 1)
         {
             _targetLuid = adapters[0];
-            return _targetLuid;
         }
-
-        if (adapters.Count > 1)
+        else if (adapters.Count > 1)
         {
             HashSet<ulong> pdhLuids = Pdh.PeekAdapterLuids();
+            pdhCount = pdhLuids.Count;
             foreach (ulong luid in adapters)
                 if (pdhLuids.Contains(luid))
                 {
                     _targetLuid = luid;
-                    return _targetLuid;
+                    break;
                 }
-            _targetLuid = adapters[0];
+            _targetLuid ??= adapters[0];
+        }
+        else
+        {
+            HashSet<ulong> only = Pdh.PeekAdapterLuids();
+            pdhCount = only.Count;
+            if (only.Count == 1)
+                foreach (ulong luid in only)
+                    _targetLuid = luid;
+        }
+
+        if (_targetLuid is not null)
+        {
+            _adapterResolved = true;
+            if (_resolveFailedBefore)
+            {
+                _resolveFailedBefore = false;
+                Logger.WriteLine($"GPU fallback: display adapter resolved on retry (LUID 0x{_targetLuid:X16})");
+            }
             return _targetLuid;
         }
 
-        HashSet<ulong> only = Pdh.PeekAdapterLuids();
-        if (only.Count == 1)
-            foreach (ulong luid in only)
-                _targetLuid = luid;
-
-        return _targetLuid;
+        _resolveFailedBefore = true;
+        if (!_resolveFailureLogged)
+        {
+            _resolveFailureLogged = true;
+            Logger.WriteLine($"GPU fallback: no display adapter resolved (D3DKMT enumeration returned {adapters.Count}, PDH adapters {pdhCount}); will retry");
+        }
+        return null;
     }
 
     // ------------------------------------------------------------------
@@ -120,10 +158,38 @@ internal static class WddmGpuFallback
             _tempTime = Environment.TickCount64;
             _temp = null;
 
-            ulong? luid = TargetLuid();
-            if (luid is null) return null;
+            // The resolved target adapter goes first; if it yields no
+            // plausible temperature, every other enumerated adapter is
+            // tried in order — perf data can live on an adapter that
+            // adapter selection did not pick.
+            var tried = new HashSet<ulong>();
+            ulong? target = TargetLuid();
+            if (target is not null)
+            {
+                tried.Add((ulong)target);
+                _temp = Kmt.QueryTemperatureC((ulong)target);
+                if (_temp is not null) return _temp;
+            }
 
-            _temp = Kmt.QueryTemperatureC((ulong)luid);
+            foreach (ulong luid in Kmt.EnumAdapterLuids())
+            {
+                if (!tried.Add(luid)) continue;
+                _temp = Kmt.QueryTemperatureC(luid);
+                if (_temp is not null) return _temp;
+            }
+
+            // Every adapter we know about hard-failed: latch the
+            // temperature source off (with one log line) instead of
+            // re-querying broken adapters on every poll. An adapter
+            // that answered with no sensor (temperature 0) is not a
+            // failure and does not count towards the latch.
+            if (tried.Count > 0)
+            {
+                bool allFailed = true;
+                foreach (ulong luid in tried)
+                    if (!Kmt.IsTempAdapterFailed(luid)) { allFailed = false; break; }
+                if (allFailed) Kmt.LatchTempFailed();
+            }
             return _temp;
         }
     }
@@ -367,13 +433,23 @@ internal static class WddmGpuFallback
         [DllImport("gdi32.dll")]
         private static extern int D3DKMTQueryAdapterInfo(ref D3DKMT_QUERYADAPTERINFO pQueryAdapterInfo);
 
+        // A failed enumeration is retried on the same slow cadence as
+        // adapter resolution, not latched for the session; the failure
+        // is logged once. (A successful call that returns zero
+        // adapters is not a failure here — adapter resolution logs
+        // that case with its counts.)
+        private const int EnumRetryMs = 30000;
+
         private static bool _enumFailed;
+        private static long _enumFailTime = -EnumRetryMs;
+        private static bool _enumFailureLogged;
         private static bool _tempFailed;
+        private static readonly HashSet<ulong> _tempFailedAdapters = new();
 
         public static List<ulong> EnumAdapterLuids()
         {
             var luids = new List<ulong>();
-            if (_enumFailed) return luids;
+            if (_enumFailed && Environment.TickCount64 - _enumFailTime < EnumRetryMs) return luids;
 
             try
             {
@@ -384,9 +460,10 @@ internal static class WddmGpuFallback
                 };
                 if (D3DKMTEnumAdapters(ref enumeration) != 0)
                 {
-                    _enumFailed = true;
+                    NoteEnumFailure();
                     return luids;
                 }
+                _enumFailed = false;
                 uint count = Math.Min(enumeration.NumAdapters, 16u);
                 for (int i = 0; i < count; i++)
                 {
@@ -396,14 +473,43 @@ internal static class WddmGpuFallback
             }
             catch
             {
-                _enumFailed = true;
+                NoteEnumFailure();
             }
             return luids;
         }
 
+        private static void NoteEnumFailure()
+        {
+            _enumFailed = true;
+            _enumFailTime = Environment.TickCount64;
+            if (!_enumFailureLogged)
+            {
+                _enumFailureLogged = true;
+                Logger.WriteLine("GPU fallback: D3DKMT adapter enumeration failed; will retry");
+            }
+        }
+
+        // True when this adapter's temperature query hard-failed
+        // (open or perf-data query failed), as opposed to answering
+        // with no sensor reading.
+        public static bool IsTempAdapterFailed(ulong luid)
+            => _tempFailed || _tempFailedAdapters.Contains(luid);
+
+        public static void LatchTempFailed()
+        {
+            if (_tempFailed) return;
+            _tempFailed = true;
+            Logger.WriteLine("GPU fallback: D3DKMT temperature failed on every adapter; temperature fallback disabled");
+        }
+
         public static int? QueryTemperatureC(ulong luid)
         {
-            if (_tempFailed) return null;
+            // A hard failure disables only the adapter that produced
+            // it; the caller moves on to the next one. The global
+            // _tempFailed latch is set by LatchTempFailed once every
+            // known adapter has failed (and directly, below, for
+            // failures that are not adapter-specific).
+            if (_tempFailed || _tempFailedAdapters.Contains(luid)) return null;
 
             uint hAdapter = 0;
             try
@@ -423,8 +529,8 @@ internal static class WddmGpuFallback
                 };
                 if (D3DKMTOpenAdapterFromLuid(ref open) != 0 || open.hAdapter == 0)
                 {
-                    _tempFailed = true;
-                    Logger.WriteLine("GPU fallback: D3DKMT adapter open failed; temperature fallback disabled");
+                    _tempFailedAdapters.Add(luid);
+                    Logger.WriteLine($"GPU fallback: D3DKMT adapter open failed (LUID 0x{luid:X16}); adapter skipped");
                     return null;
                 }
                 hAdapter = open.hAdapter;
@@ -443,8 +549,8 @@ internal static class WddmGpuFallback
                     };
                     if (D3DKMTQueryAdapterInfo(ref query) != 0)
                     {
-                        _tempFailed = true;
-                        Logger.WriteLine("GPU fallback: D3DKMT perf-data query failed; temperature fallback disabled");
+                        _tempFailedAdapters.Add(luid);
+                        Logger.WriteLine($"GPU fallback: D3DKMT perf-data query failed (LUID 0x{luid:X16}); adapter skipped");
                         return null;
                     }
                     perf = Marshal.PtrToStructure<D3DKMT_ADAPTER_PERFDATA>(buffer);

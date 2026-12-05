@@ -51,6 +51,11 @@ namespace GHelper.USB
         AuraStrobe = 10,
         Comet = 11,
         Flash = 12,
+        // Software-only sentinel for "rear light off". Never sent to the
+        // hardware as a mode byte — ApplyRearLight translates it to a
+        // Static + black message (RGB 0,0,0 = LEDs dark). 9 is unused by
+        // the hardware modes above.
+        Off = 9,
         HEATMAP = 20,
         GPUMODE = 21,
         AMBIENT = 22,
@@ -220,6 +225,7 @@ namespace GHelper.USB
 
         private static Dictionary<AuraMode, string> _modesRear = new Dictionary<AuraMode, string>
         {
+            { AuraMode.Off, Properties.Strings.Off },
             { AuraMode.AuraStatic, Properties.Strings.AuraStatic },
             { AuraMode.AuraBreathe, Properties.Strings.AuraBreathe },
             { AuraMode.AuraColorCycle, Properties.Strings.AuraColorCycle },
@@ -913,6 +919,9 @@ namespace GHelper.USB
             return Color.FromArgb((int)(Color.R * colorDim), (int)(Color.G * colorDim), (int)(Color.B * colorDim));
         }
 
+        // "Off" is a software mode: the strip is turned off by sending a
+        // Static message with black (0,0,0). The stored rear_color is left
+        // untouched, so turning the light back on restores the last colour.
         public static void ApplyRearLight()
         {
             if (!AppConfig.HasRearLight()) return;
@@ -921,6 +930,11 @@ namespace GHelper.USB
             SetRearColor(AppConfig.Get("rear_color"));
 
             int _speed = (Speed == AuraSpeed.Normal) ? 0xeb : (Speed == AuraSpeed.Fast) ? 0xf5 : 0xe1;
+            if (RearMode == AuraMode.Off)
+            {
+                AsusHid.Write(new List<byte[]> { AuraMessage(AuraMode.AuraStatic, Color.Black, Color.Black, _speed), MESSAGE_SET, MESSAGE_APPLY }, "Rear", AsusHid.REAR_LIGHT_PIDS);
+                return;
+            }
             AsusHid.Write(new List<byte[]> { AuraMessage(RearMode, RearColor, RearColor, _speed), MESSAGE_SET, MESSAGE_APPLY }, "Rear", AsusHid.REAR_LIGHT_PIDS);
         }
 

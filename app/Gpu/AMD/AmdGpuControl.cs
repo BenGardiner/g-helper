@@ -214,6 +214,7 @@ public class AmdGpuControl : IGpuControl
     private long _smuLogTime = -SmuLogMs;
     private bool _wddmLoadLogged;
     private bool _wddmTempLogged;
+    private bool _smuAbsentLogged;
     private const int SmuCacheMs = 2000;
     private const int SmuLogMs = 10000;
 
@@ -224,7 +225,29 @@ public class AmdGpuControl : IGpuControl
             _smuGfxTime = Environment.TickCount64;
             try
             {
-                _smuGfx = ModeControl.GetSmuService()?.GetGfxTelemetry();
+                // An absent SMU tier used to be invisible (a null
+                // service silently skipped it, which hid a missing or
+                // non-serving PawnIO behind a blank GPU temperature).
+                // Say so once per session, whichever way it is absent.
+                var smuService = ModeControl.GetSmuService();
+                if (smuService is null)
+                {
+                    if (!_smuAbsentLogged)
+                    {
+                        _smuAbsentLogged = true;
+                        Logger.WriteLine("SMU-GFX: SMU service unavailable (PawnIO not serving); SMU temperature tier skipped");
+                    }
+                    _smuGfx = null;
+                }
+                else
+                {
+                    _smuGfx = smuService.GetGfxTelemetry();
+                    if (_smuGfx is null && !_smuAbsentLogged)
+                    {
+                        _smuAbsentLogged = true;
+                        Logger.WriteLine("SMU-GFX: SMU service present but no GFX telemetry returned");
+                    }
+                }
             }
             catch (Exception ex)
             {
