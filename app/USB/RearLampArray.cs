@@ -274,82 +274,186 @@ public static class RearLampArray
     }
 }
 
-// Frame generator for the rear Synthwave chase, ported from the
-// WS2812FX C library in the owner's NorthSec badge fork
-// (BenGardiner/nsec-badge, branch workshop_badge,
-// nrf52/ws2812fx.c): mode_chase_blackout_rainbow(), chase() and
-// color_wheel(), with the defaults his commit d2276bac ("set the
-// LEDs mode defaults to the kid's favorite") stored in
-// nrf52/nsec_storage.c — mode FX_MODE_CHASE_BLACKOUT_RAINBOW,
-// speed SUPER_SLOW_SPEED = 5000 (nrf52/nsec_led_settings.h). The
-// badge strip had 40 lamps; every formula is written in terms of
-// this strip's lamp count exactly as the C code writes it in terms
-// of SEGMENT_LENGTH, so the port is the same effect at 11 lamps:
-// one full head pass per 5000 ms cycle, colour separation
-// 256 / count, step delay 5000 / count ms (the C integer
-// divisions). Like the original there is no frontier fade and no
-// pause between passes — colours switch hard, one lamp per step.
-public sealed class RearSynthwaveChase
+// Frame generator for the rear Synthwave wipe, cross-checked
+// from the owner's two badge-era codebases:
+//
+// (1) The wipe itself: WS2812FX mode_color_wipe() / color_wipe()
+// in BenGardiner/nsec-badge, branch workshop_badge_2019
+// (nrf52/src/drivers/ws2812fx.c), with the defaults his commit
+// 9a274b4a ("set aesthetic LED pattern defaults", 2021-05-13)
+// stored in nrf52/src/app/persistency.c: mode
+// FX_MODE_COLOR_WIPE, speed SUPER_SLOW_SPEED = 50000
+// (nrf52/src/app/nsec_led_settings.h), brightness MAX_BRIGHTNESS
+// (not applied here — G-Helper's own brightness control governs),
+// colors[0] = BLUE 0x0000FF, colors[1] = RED 0xFF0000,
+// colors[2] = GREEN 0x00FF00, reverse = false. mode_color_wipe
+// reads only colors[0] and colors[1]; per the owner's ruling the
+// port's cycle is BLUE -> RED only and GREEN is excluded.
+// color_wipe() paints ONE lamp per step: steps 0..L-1 fill the
+// segment with colors[0], steps L..2L-1 fill it again, in the
+// SAME direction, with colors[1]; the step counter wraps modulo
+// 2L and the per-step delay is SEGMENT.speed / (SEGMENT_LENGTH
+// * 2) — integer division, no fade, no inter-pass pause in the
+// original. Later commits on workshop_badge_2019 (6c82ac02,
+// 7f205c56, d65bccc, 995d619) touch only the strip length and
+// build files, so 9a274b4a's defaults are his latest.
+//
+// (2) The frontier fade: the wipe's hard frontier switch is the
+// weaker of the two sources. The owner's Tomu code
+// (BenGardiner/blink1mk3, branch for_tomu_fume_exxtractor,
+// firmware/firmware-v30x/main.c + color_funcs.h) fades every
+// colour change through the rgbfader: rgb_setDestN() splits
+// (dest - curr) into per-tick increments in 100x fixed point
+// (step100x = (dest100x - curr100x) / steps, stepcnt = steps + 1)
+// and rgb_updateCurrent() advances one increment per
+// led_update_millis (10 ms) tick, snapping to dest on the final
+// tick. The pattern player hands the fader the line's own
+// duration as the step count (pattern_update_next += ttmp * 10),
+// so in that code a fade always spans the FULL step interval —
+// fade/step ratio 1.0, linear. His pattern there (commit
+// d76716d2) is a single line fading all LEDs to white over
+// 100 x 10 ms. The port applies that fade model to the wipe's
+// frontier lamp: each lamp the wipe paints interpolates
+// linearly, in 100x fixed point, from its current colour to the
+// phase colour over the full wipe step interval, in 10 ms ticks
+// — so the frontier sweeps as a moving gradient edge instead of
+// a hard jump, and a lamp reaches full colour just as the next
+// step fires.
+//
+// Timing, all in 10 ms ticks exactly as both sources count:
+// SUPER_SLOW_SPEED 50000 ms = 5000 ticks per full two-colour
+// cycle; per step 5000 / (2 * count) ticks (integer division,
+// mirroring the C) — at 11 lamps, 227 ticks = 2270 ms per step,
+// one blue pass ~25 s, full cycle ~50 s. Aura speed scales time
+// as before (Slow: ~100 s cycle, Fast: ~25 s).
+public sealed class RearSynthwaveWipe
 {
-    const int CycleMs = 5000; // SUPER_SLOW_SPEED
+    const int TickMs = 10;       // led_update_millis (blink1mk3)
+    const int CycleTicks = 5000; // SUPER_SLOW_SPEED 50000 ms in ticks
+
+    static readonly Color Blue = Color.FromArgb(0, 0, 255);   // colors[0] 0x0000FF
+    static readonly Color Red = Color.FromArgb(255, 0, 0);    // colors[1] 0xFF0000
 
     readonly int count;
     readonly int[] travel; // frame positions in sweep visit order
-    readonly Color[] frame; // last frame, indexed by frame position
-    int step;  // counter_mode_step: position within the pass
-    long call; // counter_mode_call: steps since the effect started
 
-    // travelOrder: frame positions in the order the sweep visits
-    // them (RearLampArray.UpOrder on the spatial path); null walks
-    // the frame in plain position order.
-    public RearSynthwaveChase(int count, int[]? travelOrder)
+    // Per-lamp rgbfader state, indexed by frame position, in
+    // 100x fixed point (curr100x / dest100x / step100x / stepcnt),
+    // mirroring color_funcs.h field for field.
+    readonly int[] currR, currG, currB;
+    readonly int[] destR, destG, destB;
+    readonly int[] stepR, stepG, stepB;
+    readonly int[] stepCnt;
+
+    int step;       // color_wipe counter_mode_step, in [0, 2L)
+    int tickInStep; // ticks since the current wipe step fired
+    int lastPos;    // frame position the most recent step painted
+    double msCarry; // sub-tick remainder from Advance()
+
+    // travelOrder: frame positions in the order the wipe visits
+    // them (RearLampArray.UpOrder on the spatial path — lamp 10
+    // first, lamp 0 last, so the fill climbs the slash); null
+    // walks the frame in plain position order.
+    public RearSynthwaveWipe(int count, int[]? travelOrder)
     {
         this.count = count;
         travel = travelOrder ?? Enumerable.Range(0, count).ToArray();
-        frame = new Color[count];
-        for (int i = 0; i < count; i++) frame[i] = Color.Black;
+        currR = new int[count]; currG = new int[count]; currB = new int[count];
+        destR = new int[count]; destG = new int[count]; destB = new int[count];
+        stepR = new int[count]; stepG = new int[count]; stepB = new int[count];
+        stepCnt = new int[count];
+        FireStep(); // the first wipe step fires as the effect starts
     }
 
-    // Milliseconds per chase step: SEGMENT.speed / SEGMENT_LENGTH.
-    public double StepMs => (double)CycleMs / count;
+    // Ticks per wipe step: SUPER_SLOW_SPEED / (SEGMENT_LENGTH * 2),
+    // counted in 10 ms ticks, integer division as in the C.
+    public int StepTicks => CycleTicks / (2 * count);
 
-    // The colour the frontier painted on the most recent step —
-    // what the whole-strip Aura fallback shows for that step.
-    public Color CurrentPaint { get; private set; } = Color.Black;
+    // Milliseconds per wipe step (2270 at 11 lamps).
+    public int StepMs => StepTicks * TickMs;
 
-    public Color[] Frame => (Color[])frame.Clone();
+    // The frontier lamp's current interpolated colour — what the
+    // whole-strip Aura fallback shows (the one-zone analogue of
+    // the frontier fade).
+    public Color CurrentPaint => LampColor(lastPos);
 
-    // One chase() call: the lamp the head just vacated takes the
-    // step's rainbow colour, the two head lamps go black. Lamps
-    // ahead of the head keep the previous pass's colours, so the
-    // strip stays lit rainbow with a two-lamp dark gap travelling
-    // across it, repainting the gradient — rotated, because the
-    // colour index keeps counting across passes — as it goes.
-    public void Step()
+    public Color[] Frame
     {
-        int colorSep = 256 / count;
-        Color paint = Wheel(((step * colorSep) + (int)(call & 0xFF)) & 0xFF);
-        frame[travel[step]] = paint;
-        frame[travel[(step + 1) % count]] = Color.Black;
-        frame[travel[(step + 2) % count]] = Color.Black;
-        CurrentPaint = paint;
-        step = (step + 1) % count;
-        call++;
-    }
-
-    // color_wheel() from the badge source, verbatim: the wheel
-    // cycles red -> green -> blue -> red over 256 positions.
-    static Color Wheel(int pos)
-    {
-        pos = 255 - (pos & 0xFF);
-        if (pos < 85)
-            return Color.FromArgb(255 - pos * 3, 0, pos * 3);
-        if (pos < 170)
+        get
         {
-            pos -= 85;
-            return Color.FromArgb(0, pos * 3, 255 - pos * 3);
+            var f = new Color[count];
+            for (int i = 0; i < count; i++) f[i] = LampColor(i);
+            return f;
         }
-        pos -= 170;
-        return Color.FromArgb(pos * 3, 255 - pos * 3, 0);
+    }
+
+    Color LampColor(int pos) => Color.FromArgb(currR[pos] / 100, currG[pos] / 100, currB[pos] / 100);
+
+    // One color_wipe() call: paint the step's lamp — phase 1
+    // (steps 0..L-1) with colors[0], phase 2 (steps L..2L-1)
+    // with colors[1], both phases in the same travel direction
+    // (his segment reverse = false). Painting means handing the
+    // lamp's fader a new destination, per the blink1 model.
+    void FireStep()
+    {
+        int pos = travel[step % count];
+        lastPos = pos;
+        SetDest(pos, step < count ? Blue : Red, StepTicks);
+        step = (step + 1) % (2 * count);
+    }
+
+    // rgb_setDestN(): split (dest - curr) into per-tick
+    // increments in 100x fixed point; stepcnt = steps + 1.
+    void SetDest(int pos, Color color, int steps)
+    {
+        destR[pos] = color.R * 100;
+        destG[pos] = color.G * 100;
+        destB[pos] = color.B * 100;
+        stepCnt[pos] = steps + 1;
+        stepR[pos] = (destR[pos] - currR[pos]) / steps;
+        stepG[pos] = (destG[pos] - currG[pos]) / steps;
+        stepB[pos] = (destB[pos] - currB[pos]) / steps;
+    }
+
+    // rgb_updateCurrent(): one increment per tick; on the final
+    // tick snap current to destination exactly.
+    void FadeTick()
+    {
+        for (int i = 0; i < count; i++)
+        {
+            if (stepCnt[i] == 0) continue;
+            stepCnt[i]--;
+            if (stepCnt[i] != 0)
+            {
+                currR[i] += stepR[i];
+                currG[i] += stepG[i];
+                currB[i] += stepB[i];
+            }
+            else
+            {
+                currR[i] = destR[i];
+                currG[i] = destG[i];
+                currB[i] = destB[i];
+            }
+        }
+    }
+
+    // Advance the effect by elapsed wall time (already scaled by
+    // the Aura speed factor at the call site). Time is consumed
+    // in 10 ms ticks; each tick advances every active fader, and
+    // every StepTicks ticks the next wipe step fires.
+    public void Advance(double elapsedMs)
+    {
+        msCarry += elapsedMs;
+        while (msCarry >= TickMs)
+        {
+            msCarry -= TickMs;
+            FadeTick();
+            if (++tickInStep >= StepTicks)
+            {
+                tickInStep = 0;
+                FireStep();
+            }
+        }
     }
 }
