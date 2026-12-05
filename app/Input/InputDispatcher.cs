@@ -8,6 +8,9 @@ using GHelper.USB;
 using Microsoft.Win32;
 using System.Diagnostics;
 using System.Management;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.RegularExpressions;
 
 namespace GHelper.Input
@@ -924,14 +927,183 @@ namespace GHelper.Input
 
         public static void SetSlateMode(int status)
         {
+            bool written;
             try
             {
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\PriorityControl", "ConvertibleSlateMode", status, RegistryValueKind.DWord);
                 Logger.WriteLine("Setting ConvertibleSlateMode : " + status);
+                written = true;
             } catch (Exception ex)
             {
                 Logger.WriteLine("Can't set ConvertibleSlateMode: " + ex.Message);
+                written = false;
             }
+
+            if (written) EnsureSlateKeyWriteAccess();
+        }
+
+        // One-time registry permissions fix, applied by an elevated instance
+        // right after a successful slate write: grant the calling user
+        // SetValue on the PriorityControl key, so later unelevated instances
+        // write ConvertibleSlateMode directly instead of needing elevation.
+        //
+        // Why this exists: the boot process resets ConvertibleSlateMode to
+        // slate (0) on every reboot, before the keyboard cover is fully up,
+        // so the first watcher poll after every logon finds a genuine
+        // divergence whose write fails unelevated - an elevation prompt per
+        // boot, for a correction that is needed every single time. Once the
+        // grant exists, the boot correction just happens, silently, in the
+        // user's own session; elevation remains for genuine mid-session
+        // needs only if the grant is ever removed.
+        //
+        // The grant is deliberately narrow: one named user (never a broad
+        // group), SetValue + QueryValues only, on this one key, added to the
+        // existing DACL with the owner and audit sections untouched. It runs
+        // at most once per process run (plain static latch, like the
+        // elevation suppression), and any failure is logged once and never
+        // affects the slate write itself, which has already succeeded by the
+        // time this runs.
+        private static bool slateAccessFixAttempted;
+
+        private static void EnsureSlateKeyWriteAccess()
+        {
+            if (!ProcessHelper.IsUserAdministrator()) return;
+            if (slateAccessFixAttempted) return;
+            slateAccessFixAttempted = true;
+
+            try
+            {
+                SecurityIdentifier? userSid = ResolveCallingUserSid(out string userName);
+                if (userSid is null)
+                {
+                    Logger.WriteLine("Slate sync: could not identify the calling user; registry permissions fix skipped");
+                    return;
+                }
+
+                using RegistryKey key = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\PriorityControl",
+                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                    RegistryRights.ChangePermissions | RegistryRights.ReadPermissions)
+                    ?? throw new InvalidOperationException("PriorityControl key not found");
+
+                // Access view only: read and write back just the DACL, so the
+                // key's owner and audit rules are preserved exactly.
+                RegistrySecurity security = key.GetAccessControl(AccessControlSections.Access);
+                foreach (RegistryAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                {
+                    if (rule.IdentityReference.Equals(userSid)
+                        && rule.AccessControlType == AccessControlType.Allow
+                        && (rule.RegistryRights & RegistryRights.SetValue) != 0)
+                    {
+                        Logger.WriteLine($"Slate sync: {userName} already has write access to the slate-mode registry value");
+                        return;
+                    }
+                }
+
+                security.AddAccessRule(new RegistryAccessRule(
+                    userSid,
+                    RegistryRights.SetValue | RegistryRights.QueryValues,
+                    InheritanceFlags.None,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                key.SetAccessControl(security);
+                Logger.WriteLine($"Slate sync: granted {userName} write access to the slate-mode registry value, so future slate syncs no longer need elevation");
+            }
+            catch (Exception ex)
+            {
+                Logger.WriteLine("Slate sync: registry permissions fix failed: " + ex.Message);
+            }
+        }
+
+        // The account a slate write serves: the user whose data folder this
+        // session actually uses. Logger.appPath follows the config hand-off,
+        // so under an auto-elevation (where this process runs as the admin
+        // but works on the calling user's folder) the profile that owns that
+        // folder is the caller; the profile is matched against ProfileList,
+        // whose subkey names are the SIDs themselves. When no profile
+        // matches (the data folder always sits under one in practice), fall
+        // back to the interactive session user - the person at the keyboard,
+        // which is who an elevation prompt is answered by.
+        private static SecurityIdentifier? ResolveCallingUserSid(out string userName)
+        {
+            userName = "the calling user";
+
+            string? sid = FindProfileSid(Logger.appPath);
+            if (sid is not null)
+            {
+                try
+                {
+                    var identifier = new SecurityIdentifier(sid);
+                    userName = ((NTAccount)identifier.Translate(typeof(NTAccount))).Value;
+                    return identifier;
+                }
+                catch { /* fall through to the session user */ }
+            }
+
+            try
+            {
+                string? account = QuerySessionUser();
+                if (account is not null)
+                {
+                    var identifier = (SecurityIdentifier)new NTAccount(account).Translate(typeof(SecurityIdentifier));
+                    userName = account;
+                    return identifier;
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static string? FindProfileSid(string dataFolder)
+        {
+            try
+            {
+                var ancestors = new List<string>();
+                for (DirectoryInfo? dir = new DirectoryInfo(dataFolder); dir is not null; dir = dir.Parent)
+                    ancestors.Add(dir.FullName.TrimEnd('\\'));
+
+                using RegistryKey? profiles = Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+                if (profiles is null) return null;
+
+                foreach (string sid in profiles.GetSubKeyNames())
+                {
+                    using RegistryKey? entry = profiles.OpenSubKey(sid);
+                    if (entry?.GetValue("ProfileImagePath") is not string imagePath) continue;
+                    string expanded = Environment.ExpandEnvironmentVariables(imagePath).TrimEnd('\\');
+                    if (ancestors.Exists(a => string.Equals(a, expanded, StringComparison.OrdinalIgnoreCase)))
+                        return sid;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private const int WTS_CURRENT_SESSION = -1;
+        private const int WTSUserName = 5;
+        private const int WTSDomainName = 7;
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSQuerySessionInformation(nint hServer, int sessionId, int infoClass, out nint ppBuffer, out int bytesReturned);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(nint pMemory);
+
+        private static string? QuerySessionString(int infoClass)
+        {
+            if (!WTSQuerySessionInformation(nint.Zero, WTS_CURRENT_SESSION, infoClass, out nint buffer, out _))
+                return null;
+            try { return Marshal.PtrToStringUni(buffer); }
+            finally { WTSFreeMemory(buffer); }
+        }
+
+        private static string? QuerySessionUser()
+        {
+            string? user = QuerySessionString(WTSUserName);
+            if (string.IsNullOrEmpty(user)) return null;
+            string? domain = QuerySessionString(WTSDomainName);
+            return string.IsNullOrEmpty(domain) ? user : domain + "\\" + user;
         }
 
         public static void TabletMode()
