@@ -39,13 +39,19 @@ public static class RearLampArray
 
     // Frame positions in up-slash travel order: the order in which
     // a sweep that fills the strip upward visits the lamps, lower
-    // end first. Lamp IDs ascend from the strip's UPPER end — lamp
-    // 0 sits at (126.3, 42.3) mm, the origin-near end of the slash
-    // diagonal — and positions rise with ID along the slash, so
-    // position order reversed walks the strip upward: on the Z13
-    // the sweep visits lamp 10 first and lamp 0 last. This array is
-    // the single definition of the sweep direction; reverse it to
-    // flip the sweep.
+    // end first — frame positions ascending, which on this strip
+    // (position order == ascending lamp IDs, as probed) paints
+    // lamp 0 first and lamp 10 last. Grounded in the owner's
+    // MANIFOLD observation (2026-12-05): the order shipped in
+    // PR #26-#28 painted positions descending (lamp 10 -> lamp 0)
+    // on the inference, drawn from the LampArray spec's coordinate
+    // frame, that lamp 0 sits at the slash's upper end — watched
+    // from behind the lid, that order sends the frontier DOWN the
+    // slash, so the inference was wrong for the rear view and the
+    // owner's observation supersedes it (correction recorded in
+    // REAR_USB_INTERFACE_MAP.md). This array is the single
+    // definition of the sweep direction; reverse it to flip the
+    // sweep.
     static int[] upOrder = Array.Empty<int>();
 
     static byte RidAttr => (byte)(ridBase + 0x01);
@@ -162,8 +168,10 @@ public static class RearLampArray
         // strip from one end to the other.
         found.Sort((a, b) => a.X != b.X ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
         order = found.Select(l => l.Id).ToArray();
-        upOrder = new int[order.Length];
-        for (int i = 0; i < order.Length; i++) upOrder[i] = order.Length - 1 - i;
+        // Up-slash travel order (see the upOrder field comment):
+        // frame positions ascending — lamp 0 is painted first and
+        // the frontier climbs the slash as seen from behind.
+        upOrder = Enumerable.Range(0, order.Length).ToArray();
         sent = new Color[count];
         sentValid = new bool[count];
     }
@@ -315,21 +323,41 @@ public static class RearLampArray
 // 100 x 10 ms. The port applies that fade model to the wipe's
 // frontier lamp: each lamp the wipe paints interpolates
 // linearly, in 100x fixed point, from its current colour to the
-// phase colour over the full wipe step interval, in 10 ms ticks
-// — so the frontier sweeps as a moving gradient edge instead of
-// a hard jump, and a lamp reaches full colour just as the next
-// step fires.
+// phase colour over the full wipe step interval — so the
+// frontier sweeps as a moving gradient edge instead of a hard
+// jump, and a lamp reaches full colour just as the next step
+// fires. The fader's tick here is 50 ms, not the blink1's 10 ms:
+// the animator emits frames on a 50 ms timer, so a 10 ms tick
+// computed five fade states per emitted frame and four of them
+// could never be displayed. At a 50 ms tick a fade still spans
+// the full step (45 steps per lamp at 11 lamps) and the frontier
+// moves ~5.7 units per tick — the same granularity the shipped
+// 10 ms version's emitted frames actually showed (5 ticks x
+// ~1.1 units per 50 ms frame) — at one fifth of the fader work.
 //
-// Timing, all in 10 ms ticks exactly as both sources count:
-// SUPER_SLOW_SPEED 50000 ms = 5000 ticks per full two-colour
-// cycle; per step 5000 / (2 * count) ticks (integer division,
-// mirroring the C) — at 11 lamps, 227 ticks = 2270 ms per step,
-// one blue pass ~25 s, full cycle ~50 s. Aura speed scales time
-// as before (Slow: ~100 s cycle, Fast: ~25 s).
+// Timing, set by the owner's final rule (2026-12-05): one
+// colour's frontier crossing of the slash takes the same total
+// time as the wipe crossing the badge's full strip, from his
+// badge code at 9a274b4a. There the strip is NEOPIXEL_COUNT 17
+// and the per-step delay is speed / (2 * LENGTH) = 50000 / 34 =
+// 1470 ms, so the badge crossing is 17 x 1470 = 24,990 ms — the
+// formula makes a one-colour crossing speed / 2 = 25 s at any
+// strip length, up to integer-division residue. Over the
+// slash's 11 lamps: step = (50000 / 2) / 11 in 50 ms ticks =
+// 1000 / 2 / 11 = 45 ticks = 2250 ms per lamp, crossing
+// 45 x 11 x 50 = 24,750 ms (the same kind of integer residue as
+// the badge's own 24,990 vs 25,000). That is, within rounding,
+// the crossing PR #28 already shipped (2270 ms per step,
+// 24,970 ms per pass in 10 ms ticks): the owner's rule
+// recomputes to the shipped value, and his brief 30%-slower
+// instruction from the same day (2950 ms per step) was
+// superseded by this rule before it landed and is not applied.
+// Full two-colour cycle ~49.5 s at Normal; Aura speed scales
+// time as before (Slow ~99 s, Fast ~24.75 s).
 public sealed class RearSynthwaveWipe
 {
-    const int TickMs = 10;       // led_update_millis (blink1mk3)
-    const int CycleTicks = 5000; // SUPER_SLOW_SPEED 50000 ms in ticks
+    const int TickMs = 50;       // emission cadence (see the fade note above)
+    const int CycleTicks = 1000; // SUPER_SLOW_SPEED 50000 ms in 50 ms ticks
 
     static readonly Color Blue = Color.FromArgb(0, 0, 255);   // colors[0] 0x0000FF
     static readonly Color Red = Color.FromArgb(255, 0, 0);    // colors[1] 0xFF0000
@@ -351,9 +379,9 @@ public sealed class RearSynthwaveWipe
     double msCarry; // sub-tick remainder from Advance()
 
     // travelOrder: frame positions in the order the wipe visits
-    // them (RearLampArray.UpOrder on the spatial path — lamp 10
-    // first, lamp 0 last, so the fill climbs the slash); null
-    // walks the frame in plain position order.
+    // them (RearLampArray.UpOrder on the spatial path — lamp 0
+    // first, lamp 10 last, so the fill climbs the slash as seen
+    // from behind); null walks the frame in plain position order.
     public RearSynthwaveWipe(int count, int[]? travelOrder)
     {
         this.count = count;
@@ -365,11 +393,12 @@ public sealed class RearSynthwaveWipe
         FireStep(); // the first wipe step fires as the effect starts
     }
 
-    // Ticks per wipe step: SUPER_SLOW_SPEED / (SEGMENT_LENGTH * 2),
-    // counted in 10 ms ticks, integer division as in the C.
-    public int StepTicks => CycleTicks / (2 * count);
+    // Ticks per wipe step: the badge crossing (CycleTicks / 2 —
+    // a one-colour crossing is speed / 2 at any strip length)
+    // spread over this strip's lamps, integer division as in the C.
+    public int StepTicks => (CycleTicks / 2) / count;
 
-    // Milliseconds per wipe step (2270 at 11 lamps).
+    // Milliseconds per wipe step (2250 at 11 lamps).
     public int StepMs => StepTicks * TickMs;
 
     // The frontier lamp's current interpolated colour — what the
@@ -440,7 +469,7 @@ public sealed class RearSynthwaveWipe
 
     // Advance the effect by elapsed wall time (already scaled by
     // the Aura speed factor at the call site). Time is consumed
-    // in 10 ms ticks; each tick advances every active fader, and
+    // in 50 ms ticks; each tick advances every active fader, and
     // every StepTicks ticks the next wipe step fires.
     public void Advance(double elapsedMs)
     {
