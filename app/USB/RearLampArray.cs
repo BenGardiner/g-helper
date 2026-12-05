@@ -37,6 +37,17 @@ public static class RearLampArray
     static Color[] sent = Array.Empty<Color>();
     static bool[] sentValid = Array.Empty<bool>();
 
+    // Frame positions in up-slash travel order: the order in which
+    // a sweep that fills the strip upward visits the lamps, lower
+    // end first. Lamp IDs ascend from the strip's UPPER end — lamp
+    // 0 sits at (126.3, 42.3) mm, the origin-near end of the slash
+    // diagonal — and positions rise with ID along the slash, so
+    // position order reversed walks the strip upward: on the Z13
+    // the sweep visits lamp 10 first and lamp 0 last. This array is
+    // the single definition of the sweep direction; reverse it to
+    // flip the sweep.
+    static int[] upOrder = Array.Empty<int>();
+
     static byte RidAttr => (byte)(ridBase + 0x01);
     static byte RidRequest => (byte)(ridBase + 0x02);
     static byte RidResponse => (byte)(ridBase + 0x03);
@@ -44,6 +55,9 @@ public static class RearLampArray
     static byte RidControl => (byte)(ridBase + 0x06);
 
     public static int LampCount => order.Length;
+
+    // Frame positions in up-slash travel order (see upOrder above).
+    public static int[] UpOrder => upOrder;
 
     public static bool Available
     {
@@ -148,6 +162,8 @@ public static class RearLampArray
         // strip from one end to the other.
         found.Sort((a, b) => a.X != b.X ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
         order = found.Select(l => l.Id).ToArray();
+        upOrder = new int[order.Length];
+        for (int i = 0; i < order.Length; i++) upOrder[i] = order.Length - 1 - i;
         sent = new Color[count];
         sentValid = new bool[count];
     }
@@ -255,5 +271,85 @@ public static class RearLampArray
             sentValid[id] = true;
         }
         return true;
+    }
+}
+
+// Frame generator for the rear Synthwave chase, ported from the
+// WS2812FX C library in the owner's NorthSec badge fork
+// (BenGardiner/nsec-badge, branch workshop_badge,
+// nrf52/ws2812fx.c): mode_chase_blackout_rainbow(), chase() and
+// color_wheel(), with the defaults his commit d2276bac ("set the
+// LEDs mode defaults to the kid's favorite") stored in
+// nrf52/nsec_storage.c — mode FX_MODE_CHASE_BLACKOUT_RAINBOW,
+// speed SUPER_SLOW_SPEED = 5000 (nrf52/nsec_led_settings.h). The
+// badge strip had 40 lamps; every formula is written in terms of
+// this strip's lamp count exactly as the C code writes it in terms
+// of SEGMENT_LENGTH, so the port is the same effect at 11 lamps:
+// one full head pass per 5000 ms cycle, colour separation
+// 256 / count, step delay 5000 / count ms (the C integer
+// divisions). Like the original there is no frontier fade and no
+// pause between passes — colours switch hard, one lamp per step.
+public sealed class RearSynthwaveChase
+{
+    const int CycleMs = 5000; // SUPER_SLOW_SPEED
+
+    readonly int count;
+    readonly int[] travel; // frame positions in sweep visit order
+    readonly Color[] frame; // last frame, indexed by frame position
+    int step;  // counter_mode_step: position within the pass
+    long call; // counter_mode_call: steps since the effect started
+
+    // travelOrder: frame positions in the order the sweep visits
+    // them (RearLampArray.UpOrder on the spatial path); null walks
+    // the frame in plain position order.
+    public RearSynthwaveChase(int count, int[]? travelOrder)
+    {
+        this.count = count;
+        travel = travelOrder ?? Enumerable.Range(0, count).ToArray();
+        frame = new Color[count];
+        for (int i = 0; i < count; i++) frame[i] = Color.Black;
+    }
+
+    // Milliseconds per chase step: SEGMENT.speed / SEGMENT_LENGTH.
+    public double StepMs => (double)CycleMs / count;
+
+    // The colour the frontier painted on the most recent step —
+    // what the whole-strip Aura fallback shows for that step.
+    public Color CurrentPaint { get; private set; } = Color.Black;
+
+    public Color[] Frame => (Color[])frame.Clone();
+
+    // One chase() call: the lamp the head just vacated takes the
+    // step's rainbow colour, the two head lamps go black. Lamps
+    // ahead of the head keep the previous pass's colours, so the
+    // strip stays lit rainbow with a two-lamp dark gap travelling
+    // across it, repainting the gradient — rotated, because the
+    // colour index keeps counting across passes — as it goes.
+    public void Step()
+    {
+        int colorSep = 256 / count;
+        Color paint = Wheel(((step * colorSep) + (int)(call & 0xFF)) & 0xFF);
+        frame[travel[step]] = paint;
+        frame[travel[(step + 1) % count]] = Color.Black;
+        frame[travel[(step + 2) % count]] = Color.Black;
+        CurrentPaint = paint;
+        step = (step + 1) % count;
+        call++;
+    }
+
+    // color_wheel() from the badge source, verbatim: the wheel
+    // cycles red -> green -> blue -> red over 256 positions.
+    static Color Wheel(int pos)
+    {
+        pos = 255 - (pos & 0xFF);
+        if (pos < 85)
+            return Color.FromArgb(255 - pos * 3, 0, pos * 3);
+        if (pos < 170)
+        {
+            pos -= 85;
+            return Color.FromArgb(0, pos * 3, 255 - pos * 3);
+        }
+        pos -= 170;
+        return Color.FromArgb(pos * 3, 255 - pos * 3, 0);
     }
 }
