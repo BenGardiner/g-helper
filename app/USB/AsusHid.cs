@@ -126,8 +126,19 @@ public static class AsusHid
 
     public static void WriteInput(byte[] data, string? log = "USB")
     {
+        WriteInput(data, log, null);
+    }
+
+    // pids scopes the delivery the way Write's pids argument does;
+    // null keeps the historical ALL_PIDS delivery. Callers sending
+    // a command that belongs to one device family (the keyboard
+    // brightness command, Aura.DirectBrightness) must scope it:
+    // unscoped delivery reaches every device that merely declares
+    // the 0x5A vendor pipe, the rear light controller included.
+    public static void WriteInput(byte[] data, string? log, int[]? pids)
+    {
         lock (hidLock)
-        foreach (var device in FindDevices(INPUT_ID))
+        foreach (var device in FindDevices(INPUT_ID, pids))
         {
             try
             {
