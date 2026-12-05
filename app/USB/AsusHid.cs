@@ -10,7 +10,7 @@ public static class AsusHid
     public const byte INPUT_ID = 0x5a;
     public const byte AURA_ID = 0x5d;
 
-    public static int[] MAIN_AURA_PIDS = { 0x1a30, 0x1854, 0x1869, 0x1866, 0x19b6, 0x1822, 0x1837, 0x1854, 0x184a, 0x183d, 0x8502, 0x1807, 0x17e0, 0x1abe, 0x1b4c, 0x1b6e, 0x1b2c, 0x8854, 0x1CE7, 0x1ce6, 0x1bf2, 0x1bf3, 0x1cd7, 0x1cd8 };
+    public static int[] MAIN_AURA_PIDS = { 0x1a30, 0x1854, 0x1869, 0x1866, 0x19b6, 0x1822, 0x1837, 0x1854, 0x184a, 0x183d, 0x8502, 0x1807, 0x17e0, 0x1abe, 0x1b4c, 0x1b6e, 0x1b2c, 0x8854, 0x1CE7, 0x1ce6, 0x1bf2, 0x1bf3, 0x1cd7, 0x1cd8, 0x4b42 };
     public static int[] REAR_LIGHT_PIDS = { 0x18c6 };
     public static int[] ALL_PIDS = MAIN_AURA_PIDS.Concat(REAR_LIGHT_PIDS).ToArray();
 
@@ -99,7 +99,7 @@ public static class AsusHid
                 if (z13 is not null) return z13.Open();
             }
 
-            if (AppConfig.IsS17())
+            if (AppConfig.IsS17() && reportId == INPUT_ID)
             {
                 var s17 = devices.Where(device => device.ProductID == 0x18c6).FirstOrDefault();
                 if (s17 is not null) return s17.Open();
@@ -126,8 +126,19 @@ public static class AsusHid
 
     public static void WriteInput(byte[] data, string? log = "USB")
     {
+        WriteInput(data, log, null);
+    }
+
+    // pids scopes the delivery the way Write's pids argument does;
+    // null keeps the historical ALL_PIDS delivery. Callers sending
+    // a command that belongs to one device family (the keyboard
+    // brightness command, Aura.DirectBrightness) must scope it:
+    // unscoped delivery reaches every device that merely declares
+    // the 0x5A vendor pipe, the rear light controller included.
+    public static void WriteInput(byte[] data, string? log, int[]? pids)
+    {
         lock (hidLock)
-        foreach (var device in FindDevices(INPUT_ID))
+        foreach (var device in FindDevices(INPUT_ID, pids))
         {
             try
             {
