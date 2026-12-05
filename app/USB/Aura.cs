@@ -954,15 +954,19 @@ namespace GHelper.USB
         }
 
         // Rear Synthwave: a software-animated rear mode. The rear
-        // controller declares itself single-zone (Aura probe Type 0x04,
-        // no region flags), so the strip cannot be addressed per
-        // segment from the host — its animated hardware modes sweep
-        // the segments in firmware. The chase is therefore rendered
-        // in time instead of space: the whole strip crossfades
-        // between the synthwave pair, the mix following the same fill
-        // frontier the keyboard version sweeps across its zones, so
-        // the active fill point still fades in — it just fades in
-        // across the whole strip at once.
+        // controller's Aura face declares itself single-zone (probe
+        // Type 0x04, no region flags), but the same controller's
+        // LampArray interface (USB interface 1) enumerates the strip
+        // lamp by lamp — 11 lamps on the Flow Z13, with positions
+        // along the slash diagonal. Where that interface is present
+        // (RearLampArray), the chase is spatial: the fill frontier
+        // sweeps lamp by lamp, the frontier lamp fading in as it is
+        // crossed, lamps behind solid in the new colour, lamps ahead
+        // still in the previous one (dark on the very first pass).
+        // Where it is absent, the mode falls back to rendering the
+        // same frontier in time instead of space: the whole strip
+        // crossfades between the pair, so the active fill point still
+        // fades in — across the whole strip at once.
         static readonly Color colorRearSynthwaveBlue = Color.FromArgb(0, 119, 255);
         static readonly Color colorRearSynthwaveRed = Color.FromArgb(255, 23, 68);
 
@@ -973,6 +977,7 @@ namespace GHelper.USB
         static readonly object rearSynthwaveLock = new();
         static bool rearSynthwaveActive = false;
         static bool rearSynthwaveToBlue = true;
+        static bool rearSynthwaveFirstPass = true;
         static double rearSynthwaveProgress = 0;
         static Color rearSynthwaveColor = Color.Empty;
 
@@ -983,6 +988,7 @@ namespace GHelper.USB
                 if (rearSynthwaveActive) return; // already running: keep the chase continuous
                 rearSynthwaveActive = true;
                 rearSynthwaveToBlue = true;
+                rearSynthwaveFirstPass = true;
                 rearSynthwaveProgress = 0;
                 rearSynthwaveColor = Color.Empty;
             }
@@ -1002,6 +1008,10 @@ namespace GHelper.USB
         {
             lock (rearSynthwaveLock) rearSynthwaveActive = false;
             rearTimer?.Stop();
+            // Hand the strip back to firmware control; the caller
+            // re-applies the configured rear mode on the Aura face.
+            // No-op unless the LampArray path was engaged.
+            RearLampArray.Release();
         }
 
         private static void RearSynthwave_Elapsed(object? sender, System.Timers.ElapsedEventArgs e)
@@ -1022,6 +1032,7 @@ namespace GHelper.USB
                 {
                     rearSynthwaveProgress = 0;
                     rearSynthwaveToBlue = !rearSynthwaveToBlue;
+                    rearSynthwaveFirstPass = false;
                 }
             }
 
@@ -1032,13 +1043,48 @@ namespace GHelper.USB
 
         static void WriteRearSynthwaveFrame()
         {
+            Color target, previous;
+            double progress;
+            bool firstPass;
+            lock (rearSynthwaveLock)
+            {
+                if (!rearSynthwaveActive) return;
+                target = rearSynthwaveToBlue ? colorRearSynthwaveBlue : colorRearSynthwaveRed;
+                previous = rearSynthwaveToBlue ? colorRearSynthwaveRed : colorRearSynthwaveBlue;
+                progress = rearSynthwaveProgress;
+                firstPass = rearSynthwaveFirstPass;
+            }
+
+            if (RearLampArray.Available)
+            {
+                // Spatial chase: the frontier is measured in lamps.
+                // Lamps behind it are solid target colour, the lamp
+                // under it fades in as the frontier crosses it, lamps
+                // ahead still show the previous colour (dark on the
+                // first pass, so the strip fills up from black).
+                int count = RearLampArray.LampCount;
+                Color ahead = firstPass ? Color.Black : previous;
+                var frame = new Color[count];
+                double frontier = progress * count;
+                for (int i = 0; i < count; i++)
+                {
+                    double f = frontier - i;
+                    frame[i] = f >= 1 ? target
+                        : f <= 0 ? ahead
+                        : ColorUtils.GetWeightedAverage(ahead, target, (float)f);
+                }
+                if (RearLampArray.SetLamps(frame)) return;
+                // The LampArray write failed mid-flight; use the Aura
+                // whole-strip write for this frame (and, the driver
+                // having marked itself broken, for the rest of the
+                // session).
+            }
+
             Color color;
             lock (rearSynthwaveLock)
             {
                 if (!rearSynthwaveActive) return;
-                Color target = rearSynthwaveToBlue ? colorRearSynthwaveBlue : colorRearSynthwaveRed;
-                Color previous = rearSynthwaveToBlue ? colorRearSynthwaveRed : colorRearSynthwaveBlue;
-                color = ColorUtils.GetWeightedAverage(previous, target, (float)rearSynthwaveProgress);
+                color = ColorUtils.GetWeightedAverage(previous, target, (float)progress);
                 if (color == rearSynthwaveColor) return;
                 rearSynthwaveColor = color;
             }
