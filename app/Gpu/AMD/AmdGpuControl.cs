@@ -147,22 +147,49 @@ public class AmdGpuControl : IGpuControl
 
     public (long usedMb, long totalMb)? GetVramInfo()
     {
+        long? adlUsedMb = null;
         ADLAdapterInfo? adapter = IsValid ? _internalDiscreteAdapter : _iGPU;
-        if (adapter is null) return null;
-        int index = adapter.Value.AdapterIndex;
-
-        if (_totalVramMB <= 0)
+        if (adapter is not null)
         {
-            if (ADL2_Adapter_MemoryInfo2_Get(_adlContextHandle, index, out ADLMemoryInfo2 mem) != Adl2.ADL_SUCCESS)
-                return null;
-            _totalVramMB = mem.iMemorySize / (1024 * 1024);
-            if (_totalVramMB <= 0) return null;
+            int index = adapter.Value.AdapterIndex;
+
+            if (_totalVramMB <= 0
+                && ADL2_Adapter_MemoryInfo2_Get(_adlContextHandle, index, out ADLMemoryInfo2 mem) == Adl2.ADL_SUCCESS)
+                _totalVramMB = mem.iMemorySize / (1024 * 1024);
+
+            if (_totalVramMB > 0
+                && ADL2_Adapter_DedicatedVRAMUsage_Get(_adlContextHandle, index, out int usedMB) == Adl2.ADL_SUCCESS)
+                adlUsedMb = usedMB;
         }
 
-        if (ADL2_Adapter_DedicatedVRAMUsage_Get(_adlContextHandle, index, out int usedMB) != Adl2.ADL_SUCCESS)
-            return null;
+        // ADL working: behaviour exactly as before.
+        if (adlUsedMb is > 0) return (adlUsedMb.Value, _totalVramMB);
 
-        return (usedMB, _totalVramMB);
+        // Task Manager-path fallback (WDDM channel): ADL's dedicated
+        // usage reads 0 on an iGPU — its allocations live in shared
+        // memory — and ADL itself dies with the Adrenalin uninstall.
+        // The PDH GPU Adapter Memory counters Task Manager reads
+        // (Shared Usage + Dedicated Usage of the display adapter)
+        // still work in both cases.
+        var fallback = WddmGpuFallback.GetMemoryInfo();
+        if (fallback is { } f && f.usedMb > 0)
+        {
+            long totalMb = _totalVramMB > 0 ? _totalVramMB : f.totalMb;
+            if (totalMb > 0)
+            {
+                if (!_wddmMemoryLogged)
+                {
+                    _wddmMemoryLogged = true;
+                    Logger.WriteLine($"GPU fallback: memory from PDH GPU Adapter Memory counters (Task Manager path): {f.usedMb} MB");
+                }
+                return (f.usedMb, totalMb);
+            }
+        }
+
+        // Nothing better available: the ADL result as before (a zero
+        // used against a known total, or null when ADL gave nothing).
+        if (adlUsedMb is not null) return (adlUsedMb.Value, _totalVramMB);
+        return null;
     }
 
     public int? GetiGpuUse()
@@ -214,6 +241,7 @@ public class AmdGpuControl : IGpuControl
     private long _smuLogTime = -SmuLogMs;
     private bool _wddmLoadLogged;
     private bool _wddmTempLogged;
+    private bool _wddmMemoryLogged;
     private bool _smuAbsentLogged;
     private const int SmuCacheMs = 2000;
     private const int SmuLogMs = 10000;
