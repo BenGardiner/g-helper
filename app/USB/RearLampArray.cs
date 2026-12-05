@@ -330,34 +330,45 @@ public static class RearLampArray
 // the animator emits frames on a 50 ms timer, so a 10 ms tick
 // computed five fade states per emitted frame and four of them
 // could never be displayed. At a 50 ms tick a fade still spans
-// the full step (45 steps per lamp at 11 lamps) and the frontier
-// moves ~5.7 units per tick — the same granularity the shipped
-// 10 ms version's emitted frames actually showed (5 ticks x
-// ~1.1 units per 50 ms frame) — at one fifth of the fader work.
+// the full step (68 steps per lamp at 11 lamps) and the frontier
+// moves ~3.7 units per tick, at one fifth of the fader work a
+// 10 ms tick would cost.
 //
-// Timing, set by the owner's final rule (2026-12-05): one
-// colour's frontier crossing of the slash takes the same total
-// time as the wipe crossing the badge's full strip, from his
-// badge code at 9a274b4a. There the strip is NEOPIXEL_COUNT 17
-// and the per-step delay is speed / (2 * LENGTH) = 50000 / 34 =
-// 1470 ms, so the badge crossing is 17 x 1470 = 24,990 ms — the
-// formula makes a one-colour crossing speed / 2 = 25 s at any
-// strip length, up to integer-division residue. Over the
-// slash's 11 lamps: step = (50000 / 2) / 11 in 50 ms ticks =
-// 1000 / 2 / 11 = 45 ticks = 2250 ms per lamp, crossing
-// 45 x 11 x 50 = 24,750 ms (the same kind of integer residue as
-// the badge's own 24,990 vs 25,000). That is, within rounding,
-// the crossing PR #28 already shipped (2270 ms per step,
-// 24,970 ms per pass in 10 ms ticks): the owner's rule
-// recomputes to the shipped value, and his brief 30%-slower
-// instruction from the same day (2950 ms per step) was
-// superseded by this rule before it landed and is not applied.
-// Full two-colour cycle ~49.5 s at Normal; Aura speed scales
-// time as before (Slow ~99 s, Fast ~24.75 s).
+// Timing. The badge derivation (the owner's rule of
+// 2026-12-05): one colour's frontier crossing of the slash
+// takes the same total time as the wipe crossing the badge's
+// full strip, from his badge code at 9a274b4a. There the strip
+// is NEOPIXEL_COUNT 17 and the per-step delay is
+// speed / (2 * LENGTH) = 50000 / 34 = 1470 ms, so the badge
+// crossing is 17 x 1470 = 24,990 ms — the formula makes a
+// one-colour crossing speed / 2 = 25 s at any strip length, up
+// to integer-division residue, and a full two-colour cycle
+// equals the speed base itself (2L steps x base / (2L)). Over
+// the slash's 11 lamps the badge base gave step =
+// (50000 / 2) / 11 in 50 ms ticks = 45 ticks = 2250 ms per
+// lamp, crossing 24,750 ms, cycle ~49.5 s — within rounding
+// the crossing PR #28 had already shipped (2270 ms per step in
+// 10 ms ticks), as recorded in PR #29; his brief 30%-slower
+// instruction from the same day was superseded by the badge
+// rule before it landed and was not applied.
+//
+// The owner then ran the PR #29 build on MANIFOLD: the flicker
+// was gone and the direction was right (bottom to top), but
+// the ~50 s cycle was too fast — his explicit target
+// (2026-12-05): the full cycle should take around 75 s. Since
+// the cycle equals the speed base under the formula, the
+// port's base is now 75000 ms (the badge's own 50000 stays
+// recorded above as the derivation's origin; 75000 is the
+// owner's direct retime, not a badge value). Over the slash's
+// 11 lamps: step = (75000 / 2) / 11 in 50 ms ticks =
+// 1500 / 2 / 11 = 68 ticks = 3400 ms per lamp, crossing
+// 68 x 11 x 50 = 37,400 ms, full cycle 74,800 ms — around
+// 75 s at Normal; Aura speed scales time as before
+// (Slow ~149.6 s, Fast ~37.4 s).
 public sealed class RearSynthwaveWipe
 {
     const int TickMs = 50;       // emission cadence (see the fade note above)
-    const int CycleTicks = 1000; // SUPER_SLOW_SPEED 50000 ms in 50 ms ticks
+    const int CycleTicks = 1500; // port speed base 75000 ms in 50 ms ticks (owner's 75 s cycle; see the timing note above)
 
     static readonly Color Blue = Color.FromArgb(0, 0, 255);   // colors[0] 0x0000FF
     static readonly Color Red = Color.FromArgb(255, 0, 0);    // colors[1] 0xFF0000
@@ -398,7 +409,7 @@ public sealed class RearSynthwaveWipe
     // spread over this strip's lamps, integer division as in the C.
     public int StepTicks => (CycleTicks / 2) / count;
 
-    // Milliseconds per wipe step (2250 at 11 lamps).
+    // Milliseconds per wipe step (3400 at 11 lamps).
     public int StepMs => StepTicks * TickMs;
 
     // The frontier lamp's current interpolated colour — what the
