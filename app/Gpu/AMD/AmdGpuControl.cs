@@ -174,16 +174,21 @@ public class AmdGpuControl : IGpuControl
         var fallback = WddmGpuFallback.GetMemoryInfo();
         if (fallback is { } f && f.usedMb > 0)
         {
+            // The fallback guarantees a total > 0 alongside a used
+            // figure (its PDH limit total, else system RAM as the
+            // last resort), so the result passes the consumer's
+            // totalMb > 0 gate; the ADL total still wins when ADL
+            // knows one. (Before this, a valid PDH used reading was
+            // dropped here whenever neither ADL nor the PDH limit
+            // counters could supply a total, and the overlay showed
+            // 0.0GB despite the reading.)
             long totalMb = _totalVramMB > 0 ? _totalVramMB : f.totalMb;
-            if (totalMb > 0)
+            if (!_wddmMemoryLogged)
             {
-                if (!_wddmMemoryLogged)
-                {
-                    _wddmMemoryLogged = true;
-                    Logger.WriteLine($"GPU fallback: memory from PDH GPU Adapter Memory counters (Task Manager path): {f.usedMb} MB");
-                }
-                return (f.usedMb, totalMb);
+                _wddmMemoryLogged = true;
+                Logger.WriteLine($"GPU fallback: memory from PDH GPU Adapter Memory counters (Task Manager path): {f.usedMb} MB");
             }
+            return (f.usedMb, totalMb);
         }
 
         // Nothing better available: the ADL result as before (a zero
