@@ -25,8 +25,10 @@ namespace GHelper.Gpu.AMD;
 //     adapter perf data, the source Task Manager uses" on a Radeon
 //     8060S; Microsoft PowerToys issue #46434 proposes the same).
 //   * Memory — the PDH counters "\GPU Adapter Memory(*)\Shared
-//     Usage" + "\Dedicated Usage" for the target adapter (with the
-//     matching "\... Limit" counters as the total): the sum Task
+//     Usage" + "\Dedicated Usage" for the target adapter (the
+//     matching "\... Limit" counters supply the total when they
+//     exist — they do not under those names on every Windows
+//     build, so they are best-effort): the sum Task
 //     Manager shows as GPU memory used. ADL's dedicated-VRAM usage
 //     reads 0 on an iGPU — its allocations live in shared memory —
 //     so without ADL the memory figure needs this channel too.
@@ -412,6 +414,8 @@ internal static class WddmGpuFallback
         private static nint _memSharedLimit;
         private static nint _memDedicatedLimit;
         private static bool _memFailed;
+        private static bool _memLimitUnavailableLogged;
+        private static bool _memTotalUnavailableLogged;
 
         private static bool EnsureMemoryQuery()
         {
@@ -420,15 +424,47 @@ internal static class WddmGpuFallback
 
             try
             {
-                if (PdhOpenQuery(null, nint.Zero, out _memQuery) != 0 ||
-                    PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Shared Usage", nint.Zero, out _memSharedUsage) != 0 ||
-                    PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Dedicated Usage", nint.Zero, out _memDedicatedUsage) != 0 ||
-                    PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Shared Limit", nint.Zero, out _memSharedLimit) != 0 ||
-                    PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Dedicated Limit", nint.Zero, out _memDedicatedLimit) != 0)
+                uint status = PdhOpenQuery(null, nint.Zero, out _memQuery);
+                if (status != 0)
                 {
-                    DisableMemory("counter set unavailable");
+                    DisableMemory($"query open failed 0x{status:X8}");
                     return false;
                 }
+
+                // Counters are added INDIVIDUALLY. The usage counters
+                // are REQUIRED — without either there is no used
+                // figure at all — and a failure names the exact
+                // counter and PDH status. (The original all-or-nothing
+                // setup reported a generic "counter set unavailable"
+                // and let one missing counter kill the whole tier.)
+                status = PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Shared Usage", nint.Zero, out _memSharedUsage);
+                if (status != 0)
+                {
+                    _memSharedUsage = nint.Zero;
+                    DisableMemory($"Shared Usage add failed 0x{status:X8}");
+                    return false;
+                }
+                status = PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Dedicated Usage", nint.Zero, out _memDedicatedUsage);
+                if (status != 0)
+                {
+                    _memDedicatedUsage = nint.Zero;
+                    DisableMemory($"Dedicated Usage add failed 0x{status:X8}");
+                    return false;
+                }
+
+                // The limit counters are OPTIONAL: they only supply
+                // the total, and GetVramInfo prefers the ADL total
+                // when ADL knows one. On the user's main Z13 one of
+                // them does not exist under this name — a failed add
+                // leaves the handle zero (CollectMemory reads a zero
+                // handle as 0), logs once, and the tier lives on.
+                uint sharedLimitStatus = PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Shared Limit", nint.Zero, out _memSharedLimit);
+                if (sharedLimitStatus != 0) _memSharedLimit = nint.Zero;
+                uint dedicatedLimitStatus = PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Dedicated Limit", nint.Zero, out _memDedicatedLimit);
+                if (dedicatedLimitStatus != 0) _memDedicatedLimit = nint.Zero;
+                if (sharedLimitStatus != 0 || dedicatedLimitStatus != 0)
+                    NoteMemLimitUnavailable();
+
                 // Usage/limit counters are raw values, not rates, but
                 // a collect is still needed before the first read.
                 PdhCollectQueryData(_memQuery);
@@ -439,6 +475,20 @@ internal static class WddmGpuFallback
                 DisableMemory(ex.Message);
                 return false;
             }
+        }
+
+        private static void NoteMemLimitUnavailable()
+        {
+            if (_memLimitUnavailableLogged) return;
+            _memLimitUnavailableLogged = true;
+            Logger.WriteLine("GPU fallback: PDH GPU Adapter Memory limit counters unavailable; memory total will come from ADL when available");
+        }
+
+        private static void NoteMemTotalUnavailable()
+        {
+            if (_memTotalUnavailableLogged) return;
+            _memTotalUnavailableLogged = true;
+            Logger.WriteLine("GPU fallback: PDH GPU Adapter Memory total unavailable (no limit counter values); memory total will come from ADL when available");
         }
 
         private static void DisableMemory(string reason)
@@ -486,8 +536,15 @@ internal static class WddmGpuFallback
                 if (sharedUsage is null && dedicatedUsage is null) return null;
 
                 double used = (sharedUsage ?? 0) + (dedicatedUsage ?? 0);
-                double total = (ValueForAdapter(_memSharedLimit, targetLuid) ?? 0)
-                             + (ValueForAdapter(_memDedicatedLimit, targetLuid) ?? 0);
+                // A zero limit handle means that counter could not be
+                // added at setup (see EnsureMemoryQuery): it counts
+                // as 0 towards the total.
+                double total = 0;
+                if (_memSharedLimit != nint.Zero)
+                    total += ValueForAdapter(_memSharedLimit, targetLuid) ?? 0;
+                if (_memDedicatedLimit != nint.Zero)
+                    total += ValueForAdapter(_memDedicatedLimit, targetLuid) ?? 0;
+                if (used > 0 && total <= 0) NoteMemTotalUnavailable();
                 return (used, total);
             }
             catch (Exception ex)
