@@ -24,6 +24,12 @@ namespace GHelper.Gpu.AMD;
 //     Task Manager displays (ZenTalk report of 73 C via "D3DKMT
 //     adapter perf data, the source Task Manager uses" on a Radeon
 //     8060S; Microsoft PowerToys issue #46434 proposes the same).
+//   * Memory — the PDH counters "\GPU Adapter Memory(*)\Shared
+//     Usage" + "\Dedicated Usage" for the target adapter (with the
+//     matching "\... Limit" counters as the total): the sum Task
+//     Manager shows as GPU memory used. ADL's dedicated-VRAM usage
+//     reads 0 on an iGPU — its allocations live in shared memory —
+//     so without ADL the memory figure needs this channel too.
 //
 // Everything here is best-effort: any failure (counter set missing,
 // access denied — a restricted account on NFORM was denied the GPU
@@ -194,9 +200,41 @@ internal static class WddmGpuFallback
         }
     }
 
+    // ------------------------------------------------------------------
+    // Memory via PDH GPU Adapter Memory counters: Shared Usage +
+    // Dedicated Usage of the target adapter (the figure Task Manager
+    // shows as GPU memory used), with Shared Limit + Dedicated Limit
+    // as the total. Null when the counters cannot be read or the
+    // adapter has no instance in the set.
+    // ------------------------------------------------------------------
+    private static (long usedMb, long totalMb)? _memory;
+    private static long _memoryTime = -CacheMs;
+
+    public static (long usedMb, long totalMb)? GetMemoryInfo()
+    {
+        lock (Lock)
+        {
+            if (Environment.TickCount64 - _memoryTime < CacheMs) return _memory;
+            _memoryTime = Environment.TickCount64;
+            _memory = null;
+
+            ulong? luid = TargetLuid();
+            if (luid is null) return null;
+
+            (double usedBytes, double totalBytes)? mem = Pdh.CollectMemory((ulong)luid);
+            if (mem is null) return null;
+
+            long usedMb = (long)Math.Round(mem.Value.usedBytes / (1024.0 * 1024.0));
+            long totalMb = (long)Math.Round(mem.Value.totalBytes / (1024.0 * 1024.0));
+            _memory = (usedMb, totalMb);
+            return _memory;
+        }
+    }
+
     // ==================================================================
-    // PDH: one query, opened once and reused; a wildcard counter whose
-    // formatted array is re-read on every collect.
+    // PDH: one query per counter set (GPU Engine, GPU Adapter
+    // Memory), each opened once and reused; wildcard counters whose
+    // formatted arrays are re-read on every collect.
     // ==================================================================
     private static class Pdh
     {
@@ -287,6 +325,47 @@ internal static class WddmGpuFallback
             return sums is null ? new HashSet<ulong>() : new HashSet<ulong>(sums.Keys);
         }
 
+        // One formatted-array read of a wildcard counter: the valid
+        // (instance name, value) pairs, values clamped at 0. Null when
+        // the array cannot be read at all.
+        private static List<(string Name, double Value)>? ReadCounterArray(nint counter)
+        {
+            uint bufferSize = 0, itemCount = 0;
+            uint status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, ref bufferSize, ref itemCount, nint.Zero);
+            if (status != PDH_MORE_DATA || bufferSize == 0) return null;
+
+            nint buffer = Marshal.AllocHGlobal((int)bufferSize);
+            try
+            {
+                status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, ref bufferSize, ref itemCount, buffer);
+                if (status != 0) return null;
+
+                int itemSize = Marshal.SizeOf<PDH_FMT_COUNTERVALUE_ITEM>();
+                var items = new List<(string Name, double Value)>();
+                for (int i = 0; i < itemCount; i++)
+                {
+                    var item = Marshal.PtrToStructure<PDH_FMT_COUNTERVALUE_ITEM>(buffer + i * itemSize);
+                    // 0 = valid data, 1 = new data; anything else
+                    // (no data, invalid data) is skipped.
+                    if (item.FmtValue.CStatus > 1 || item.szName is null) continue;
+                    items.Add((item.szName, Math.Max(0, item.FmtValue.doubleValue)));
+                }
+                return items;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        private static ulong? ParseLuid(string instanceName)
+        {
+            Match m = LuidPattern.Match(instanceName);
+            if (!m.Success) return null;
+            return (Convert.ToUInt64(m.Groups[1].Value, 16) << 32)
+                 | Convert.ToUInt64(m.Groups[2].Value, 16);
+        }
+
         // Sum of every engine instance per adapter LUID, or null when
         // the counters cannot be read at all.
         public static Dictionary<ulong, double>? CollectAdapterSums()
@@ -302,43 +381,118 @@ internal static class WddmGpuFallback
                     return null;
                 }
 
-                uint bufferSize = 0, itemCount = 0;
-                status = PdhGetFormattedCounterArrayW(_counter, PDH_FMT_DOUBLE, ref bufferSize, ref itemCount, nint.Zero);
-                if (status != PDH_MORE_DATA || bufferSize == 0) return null;
+                var items = ReadCounterArray(_counter);
+                if (items is null) return null;
 
-                nint buffer = Marshal.AllocHGlobal((int)bufferSize);
-                try
+                var sums = new Dictionary<ulong, double>();
+                foreach (var (name, value) in items)
                 {
-                    status = PdhGetFormattedCounterArrayW(_counter, PDH_FMT_DOUBLE, ref bufferSize, ref itemCount, buffer);
-                    if (status != 0) return null;
-
-                    int itemSize = Marshal.SizeOf<PDH_FMT_COUNTERVALUE_ITEM>();
-                    var sums = new Dictionary<ulong, double>();
-                    for (int i = 0; i < itemCount; i++)
-                    {
-                        var item = Marshal.PtrToStructure<PDH_FMT_COUNTERVALUE_ITEM>(buffer + i * itemSize);
-                        // 0 = valid data, 1 = new data; anything else
-                        // (no data, invalid data) is skipped.
-                        if (item.FmtValue.CStatus > 1 || item.szName is null) continue;
-
-                        Match m = LuidPattern.Match(item.szName);
-                        if (!m.Success) continue;
-
-                        ulong luid = (Convert.ToUInt64(m.Groups[1].Value, 16) << 32)
-                                   | Convert.ToUInt64(m.Groups[2].Value, 16);
-                        double value = Math.Max(0, item.FmtValue.doubleValue);
-                        sums[luid] = sums.GetValueOrDefault(luid) + value;
-                    }
-                    return sums;
+                    if (ParseLuid(name) is not ulong luid) continue;
+                    sums[luid] = sums.GetValueOrDefault(luid) + value;
                 }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
-                }
+                return sums;
             }
             catch (Exception ex)
             {
                 Disable(ex.Message);
+                return null;
+            }
+        }
+
+        // --------------------------------------------------------------
+        // GPU Adapter Memory: a second query with its own failure
+        // latch, so a denied or missing memory counter set never takes
+        // the engine counters down with it (and vice versa). Instance
+        // names are "luid_0x00000000_0x00ABCDEF_phys_0"; the usage and
+        // limit values are raw byte counts.
+        // --------------------------------------------------------------
+        private static nint _memQuery;
+        private static nint _memSharedUsage;
+        private static nint _memDedicatedUsage;
+        private static nint _memSharedLimit;
+        private static nint _memDedicatedLimit;
+        private static bool _memFailed;
+
+        private static bool EnsureMemoryQuery()
+        {
+            if (_memSharedUsage != nint.Zero) return true;
+            if (_memFailed) return false;
+
+            try
+            {
+                if (PdhOpenQuery(null, nint.Zero, out _memQuery) != 0 ||
+                    PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Shared Usage", nint.Zero, out _memSharedUsage) != 0 ||
+                    PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Dedicated Usage", nint.Zero, out _memDedicatedUsage) != 0 ||
+                    PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Shared Limit", nint.Zero, out _memSharedLimit) != 0 ||
+                    PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Dedicated Limit", nint.Zero, out _memDedicatedLimit) != 0)
+                {
+                    DisableMemory("counter set unavailable");
+                    return false;
+                }
+                // Usage/limit counters are raw values, not rates, but
+                // a collect is still needed before the first read.
+                PdhCollectQueryData(_memQuery);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                DisableMemory(ex.Message);
+                return false;
+            }
+        }
+
+        private static void DisableMemory(string reason)
+        {
+            _memFailed = true;
+            if (_memQuery != nint.Zero)
+            {
+                try { PdhCloseQuery(_memQuery); } catch { }
+                _memQuery = nint.Zero;
+                _memSharedUsage = nint.Zero;
+                _memDedicatedUsage = nint.Zero;
+                _memSharedLimit = nint.Zero;
+                _memDedicatedLimit = nint.Zero;
+            }
+            Logger.WriteLine($"GPU fallback: PDH GPU Adapter Memory counters unavailable ({reason}); memory fallback disabled");
+        }
+
+        private static double? ValueForAdapter(nint counter, ulong targetLuid)
+        {
+            var items = ReadCounterArray(counter);
+            if (items is null) return null;
+            foreach (var (name, value) in items)
+                if (ParseLuid(name) == targetLuid) return value;
+            return null;
+        }
+
+        // (used, total) byte counts for one adapter, or null when the
+        // counters cannot be read or the adapter has neither a shared
+        // nor a dedicated usage instance.
+        public static (double usedBytes, double totalBytes)? CollectMemory(ulong targetLuid)
+        {
+            if (!EnsureMemoryQuery()) return null;
+
+            try
+            {
+                uint status = PdhCollectQueryData(_memQuery);
+                if (status != 0)
+                {
+                    DisableMemory($"collect failed 0x{status:X8}");
+                    return null;
+                }
+
+                double? sharedUsage = ValueForAdapter(_memSharedUsage, targetLuid);
+                double? dedicatedUsage = ValueForAdapter(_memDedicatedUsage, targetLuid);
+                if (sharedUsage is null && dedicatedUsage is null) return null;
+
+                double used = (sharedUsage ?? 0) + (dedicatedUsage ?? 0);
+                double total = (ValueForAdapter(_memSharedLimit, targetLuid) ?? 0)
+                             + (ValueForAdapter(_memDedicatedLimit, targetLuid) ?? 0);
+                return (used, total);
+            }
+            catch (Exception ex)
+            {
+                DisableMemory(ex.Message);
                 return null;
             }
         }
