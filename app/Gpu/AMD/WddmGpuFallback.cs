@@ -25,13 +25,16 @@ namespace GHelper.Gpu.AMD;
 //     adapter perf data, the source Task Manager uses" on a Radeon
 //     8060S; Microsoft PowerToys issue #46434 proposes the same).
 //   * Memory — the PDH counters "\GPU Adapter Memory(*)\Shared
-//     Usage" + "\Dedicated Usage" for the target adapter (the
-//     matching "\... Limit" counters supply the total when they
-//     exist — they do not under those names on every Windows
-//     build, so they are best-effort): the sum Task
-//     Manager shows as GPU memory used. ADL's dedicated-VRAM usage
-//     reads 0 on an iGPU — its allocations live in shared memory —
-//     so without ADL the memory figure needs this channel too.
+//     Usage" + "\Dedicated Usage" for the target adapter: the sum
+//     Task Manager shows as GPU memory used. The total comes from
+//     the object's own limit counters, chosen by enumerating what
+//     the object actually offers (the assumed "Shared Limit" /
+//     "Dedicated Limit" names do not exist on every Windows build);
+//     when no measured total exists at all, total physical RAM is
+//     the last-resort total (see GetMemoryInfo). ADL's
+//     dedicated-VRAM usage reads 0 on an iGPU — its allocations
+//     live in shared memory — so without ADL the memory figure
+//     needs this channel too.
 //
 // Everything here is best-effort: any failure (counter set missing,
 // access denied — a restricted account on NFORM was denied the GPU
@@ -205,9 +208,13 @@ internal static class WddmGpuFallback
     // ------------------------------------------------------------------
     // Memory via PDH GPU Adapter Memory counters: Shared Usage +
     // Dedicated Usage of the target adapter (the figure Task Manager
-    // shows as GPU memory used), with Shared Limit + Dedicated Limit
-    // as the total. Null when the counters cannot be read or the
-    // adapter has no instance in the set.
+    // shows as GPU memory used). Total preference order: the PDH
+    // limit total when the object offers one, else total physical
+    // RAM as the last resort — so a non-null return always carries a
+    // total > 0 alongside the used figure. (The consumer gates on
+    // totalMb > 0; a valid used reading with no total anywhere was
+    // silently dropped before this.) Null when the counters cannot
+    // be read or the adapter has no instance in the set.
     // ------------------------------------------------------------------
     private static (long usedMb, long totalMb)? _memory;
     private static long _memoryTime = -CacheMs;
@@ -228,10 +235,54 @@ internal static class WddmGpuFallback
 
             long usedMb = (long)Math.Round(mem.Value.usedBytes / (1024.0 * 1024.0));
             long totalMb = (long)Math.Round(mem.Value.totalBytes / (1024.0 * 1024.0));
+            if (totalMb <= 0) totalMb = TotalPhysicalRamMb();
             _memory = (usedMb, totalMb);
             return _memory;
         }
     }
+
+    // Last-resort memory total: total physical RAM. A shared-memory
+    // iGPU's allocations are bounded by system RAM, so the used
+    // figure (the headline number) stays exact and the percentage
+    // reads conservative rather than fabricated. Used ONLY when no
+    // measured total exists (no ADL total, no PDH limit counters);
+    // logged once when it first engages.
+    private static long _ramTotalMb = -1;
+    private static bool _ramTotalLogged;
+
+    private static long TotalPhysicalRamMb()
+    {
+        if (_ramTotalMb < 0)
+        {
+            _ramTotalMb = 0;
+            var status = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+            if (GlobalMemoryStatusEx(ref status))
+                _ramTotalMb = (long)(status.ullTotalPhys / (1024UL * 1024UL));
+        }
+        if (_ramTotalMb > 0 && !_ramTotalLogged)
+        {
+            _ramTotalLogged = true;
+            Logger.WriteLine("GPU fallback: no measured memory total available; using system RAM as the total");
+        }
+        return _ramTotalMb;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
     // ==================================================================
     // PDH: one query per counter set (GPU Engine, GPU Adapter
@@ -257,6 +308,9 @@ internal static class WddmGpuFallback
 
         [DllImport("pdh.dll")]
         private static extern uint PdhCloseQuery(nint hQuery);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhExpandWildCardPathW(string? szDataSource, string szWildCardPath, nint mszExpandedPathList, ref uint pcchPathListLength, uint dwFlags);
 
         [StructLayout(LayoutKind.Explicit)]
         private struct PDH_FMT_COUNTERVALUE
@@ -411,9 +465,9 @@ internal static class WddmGpuFallback
         private static nint _memQuery;
         private static nint _memSharedUsage;
         private static nint _memDedicatedUsage;
-        private static nint _memSharedLimit;
-        private static nint _memDedicatedLimit;
+        private static readonly List<nint> _memLimits = new();
         private static bool _memFailed;
+        private static bool _memCountersLogged;
         private static bool _memLimitUnavailableLogged;
         private static bool _memTotalUnavailableLogged;
 
@@ -454,15 +508,35 @@ internal static class WddmGpuFallback
 
                 // The limit counters are OPTIONAL: they only supply
                 // the total, and GetVramInfo prefers the ADL total
-                // when ADL knows one. On the user's main Z13 one of
-                // them does not exist under this name — a failed add
-                // leaves the handle zero (CollectMemory reads a zero
-                // handle as 0), logs once, and the tier lives on.
-                uint sharedLimitStatus = PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Shared Limit", nint.Zero, out _memSharedLimit);
-                if (sharedLimitStatus != 0) _memSharedLimit = nint.Zero;
-                uint dedicatedLimitStatus = PdhAddEnglishCounterW(_memQuery, @"\GPU Adapter Memory(*)\Dedicated Limit", nint.Zero, out _memDedicatedLimit);
-                if (dedicatedLimitStatus != 0) _memDedicatedLimit = nint.Zero;
-                if (sharedLimitStatus != 0 || dedicatedLimitStatus != 0)
+                // when ADL knows one. Their names are NOT assumed:
+                // on the user's main Z13 neither "Shared Limit" nor
+                // "Dedicated Limit" exists, so the total counters
+                // are chosen from the counters the object actually
+                // offers (enumerated once, logged) — preferring
+                // those two names, accepting any name containing
+                // "Limit". If enumeration itself fails, the two
+                // assumed names are tried as before. When no limit
+                // counter can be added the PDH total is 0, and
+                // GetMemoryInfo's last-resort total applies.
+                List<string>? present = EnumerateMemoryCounterNames();
+                List<string> limitNames;
+                if (present is not null)
+                {
+                    limitNames = present.Where(n => n == "Shared Limit" || n == "Dedicated Limit").ToList();
+                    if (limitNames.Count == 0)
+                        limitNames = present.Where(n => n.Contains("Limit", StringComparison.OrdinalIgnoreCase)).ToList();
+                }
+                else
+                {
+                    limitNames = new List<string> { "Shared Limit", "Dedicated Limit" };
+                }
+                foreach (string name in limitNames)
+                {
+                    if (PdhAddEnglishCounterW(_memQuery, $@"\GPU Adapter Memory(*)\{name}", nint.Zero, out nint handle) == 0
+                        && handle != nint.Zero)
+                        _memLimits.Add(handle);
+                }
+                if (_memLimits.Count == 0)
                     NoteMemLimitUnavailable();
 
                 // Usage/limit counters are raw values, not rates, but
@@ -474,6 +548,59 @@ internal static class WddmGpuFallback
             {
                 DisableMemory(ex.Message);
                 return false;
+            }
+        }
+
+        // The distinct counter names the "GPU Adapter Memory"
+        // object actually offers on this Windows, from expanding the
+        // wildcard path (every instance, every counter). Logged once
+        // per session — names only, one line — so the next machine
+        // whose total is missing shows exactly what its object
+        // provides. Null when the expansion itself fails; the caller
+        // then falls back to the assumed counter names.
+        private static List<string>? EnumerateMemoryCounterNames()
+        {
+            try
+            {
+                uint chars = 0;
+                uint status = PdhExpandWildCardPathW(null, @"\GPU Adapter Memory(*)\*", nint.Zero, ref chars, 0);
+                if (status != PDH_MORE_DATA || chars == 0) return null;
+
+                nint buffer = Marshal.AllocHGlobal((int)chars * sizeof(char));
+                try
+                {
+                    status = PdhExpandWildCardPathW(null, @"\GPU Adapter Memory(*)\*", buffer, ref chars, 0);
+                    if (status != 0) return null;
+
+                    // The result is a multi-string: NUL-separated
+                    // paths, closed by an empty string. Read it whole
+                    // (embedded NULs survive as '\0') and split.
+                    string all = Marshal.PtrToStringUni(buffer, (int)chars) ?? string.Empty;
+                    var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string path in all.Split('\0'))
+                    {
+                        if (path.Length == 0) continue;
+                        int cut = path.LastIndexOf('\\');
+                        if (cut >= 0 && cut + 1 < path.Length)
+                            names.Add(path.Substring(cut + 1));
+                    }
+                    if (names.Count == 0) return null;
+
+                    if (!_memCountersLogged)
+                    {
+                        _memCountersLogged = true;
+                        Logger.WriteLine($"GPU fallback: PDH GPU Adapter Memory counters present: {string.Join(", ", names)}");
+                    }
+                    return names.ToList();
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -500,8 +627,7 @@ internal static class WddmGpuFallback
                 _memQuery = nint.Zero;
                 _memSharedUsage = nint.Zero;
                 _memDedicatedUsage = nint.Zero;
-                _memSharedLimit = nint.Zero;
-                _memDedicatedLimit = nint.Zero;
+                _memLimits.Clear();
             }
             Logger.WriteLine($"GPU fallback: PDH GPU Adapter Memory counters unavailable ({reason}); memory fallback disabled");
         }
@@ -536,14 +662,14 @@ internal static class WddmGpuFallback
                 if (sharedUsage is null && dedicatedUsage is null) return null;
 
                 double used = (sharedUsage ?? 0) + (dedicatedUsage ?? 0);
-                // A zero limit handle means that counter could not be
-                // added at setup (see EnsureMemoryQuery): it counts
-                // as 0 towards the total.
+                // The total is the sum of whichever limit counters
+                // setup could add (see EnsureMemoryQuery); an empty
+                // list — no limit counter exists on this Windows —
+                // leaves it 0, and GetMemoryInfo's last-resort total
+                // takes over.
                 double total = 0;
-                if (_memSharedLimit != nint.Zero)
-                    total += ValueForAdapter(_memSharedLimit, targetLuid) ?? 0;
-                if (_memDedicatedLimit != nint.Zero)
-                    total += ValueForAdapter(_memDedicatedLimit, targetLuid) ?? 0;
+                foreach (nint limit in _memLimits)
+                    total += ValueForAdapter(limit, targetLuid) ?? 0;
                 if (used > 0 && total <= 0) NoteMemTotalUnavailable();
                 return (used, total);
             }
