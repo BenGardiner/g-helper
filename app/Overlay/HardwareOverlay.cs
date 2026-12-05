@@ -79,7 +79,8 @@ namespace GHelper.Overlay
         // Full:     fps | temp + fan RPM              | chart | power | usage% | bar | bat% + rate
         // Complete: fps | name | temp + fan RPM       | chart | power | usage% | bar | MHz | mem GB | bar | bat% + rate
         //
-        // The battery column only appears while the device runs on battery (always on Ally).
+        // The battery column appears whenever the battery block is enabled,
+        // on battery and on AC alike (like the main window's battery readout).
         //
         // Click on the overlay cycles Light → Default → Full → Complete → Light.
         //
@@ -201,9 +202,7 @@ namespace GHelper.Overlay
         private bool _showNames;
         private bool _inline;
         private bool _showFps, _showTemp, _showFans, _showChart, _showPower, _showUsage, _showClocks, _showRam, _showBattery;
-        private bool _onBattery;
         private int _overlayBattery = -1;
-        private static readonly bool _isAlly = AppConfig.IsAlly();
         private bool _hidden;
         private int _shownPid;
         private bool _fgDesktop;
@@ -345,7 +344,7 @@ namespace GHelper.Overlay
                 OverlayMode.Complete => BaseCompleteWidth,
                 _                    => BaseWidth,
             };
-            if (_showBattery && _onBattery) w += BaseBatColGap + BaseBatColWidth + BaseBatIconGap + BaseBatIconWidth;
+            if (_showBattery) w += BaseBatColGap + BaseBatColWidth + BaseBatIconGap + BaseBatIconWidth;
             return _showNames ? w + BaseNameColWidth + BaseColGap : w;
         }
 
@@ -471,31 +470,15 @@ namespace GHelper.Overlay
 
             if (_showBattery)
             {
-                bool onBattery = _isAlly || _overlayBattery == 1 || SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Online;
-                if (onBattery != _onBattery)
-                {
-                    _onBattery = onBattery;
-                    ApplySensorFlags();
-
-                    Point center = new Point(Location.X + Width / 2, Location.Y + Height / 2);
-                    Screen screen = Screen.FromPoint(center);
-                    if (center.X > screen.Bounds.X + screen.Bounds.Width / 2)
-                    {
-                        int rightEdge = Location.X + Width;
-                        Invalidate();
-                        Location = new Point(rightEdge - Width, Location.Y);
-                    }
-                }
-
-                if (_onBattery)
-                {
-                    double level = HardwareControl.GetBatteryChargePercentage();
-                    _batPercent = (int)Math.Round(level);
-                    _batLevel = level > 0 ? _batPercent + "%" : "--";
-                    decimal rate = HardwareControl.batteryRate ?? 0;
-                    _batRate = rate == 0 ? "" : (rate > 0 ? "+" : "-") + Math.Abs(rate).ToString("F1");
-                    _batCharging = rate > 0;
-                }
+                // Refreshed on battery and AC alike, like the main window: the
+                // percentage always, the rate whenever the battery is charging
+                // or discharging (empty at rate 0, same as the main window).
+                double level = HardwareControl.GetBatteryChargePercentage();
+                _batPercent = (int)Math.Round(level);
+                _batLevel = level > 0 ? _batPercent + "%" : "--";
+                decimal rate = HardwareControl.batteryRate ?? 0;
+                _batRate = rate == 0 ? "" : (rate > 0 ? "+" : "-") + Math.Abs(rate).ToString("F1");
+                _batCharging = rate > 0;
             }
 
             if (_showNames)
@@ -566,7 +549,7 @@ namespace GHelper.Overlay
 
             bool showFps = _showFps, showTemp = _showTemp, showFans = _showFans, showChart = _showChart;
             bool showPower = _showPower, showUsageMetric = _showUsage, showClocks = _showClocks, showMem = _showRam, showNames = _showNames;
-            bool showBat = _showBattery && _onBattery;
+            bool showBat = _showBattery;
             bool showUsage = _showUsage || _showRam; // bar sizing is shared by the usage and ram bars
 
             int nameColW = showNames ? S(sc, BaseNameColWidth) : 0;
@@ -1021,7 +1004,8 @@ namespace GHelper.Overlay
             return AppConfig.Get(ModeKey(key, mode), def ? 1 : 0) != 0;
         }
 
-        // -1 = only on battery, 0 = off, 1 = always
+        // Tri-state as stored: 0 = off, -1 / 1 = on. When on, the battery block
+        // is shown on battery and on AC alike; the power source does not gate it.
         public static int BatteryState(int mode) =>
             AppConfig.Get(ModeKey("overlay_show_battery", mode), (OverlayMode)mode == OverlayMode.Light ? 0 : -1);
 
@@ -1051,7 +1035,7 @@ namespace GHelper.Overlay
             HardwareControl.readMemory = _showRam;
             HardwareControl.readClocks = _showClocks;
             HardwareControl.readPower  = _showPower || _showChart;
-            HardwareControl.readBattery = _showBattery && _onBattery;
+            HardwareControl.readBattery = _showBattery;
         }
 
         // Started for the FPS block, or for Auto Show to detect a game even with FPS hidden. Only
@@ -1104,7 +1088,6 @@ namespace GHelper.Overlay
             _scalePercent = Math.Clamp(AppConfig.Get("overlay_scale_percent", 100), MinScalePercent, MaxScalePercent);
             ApplyColors();
             ApplyPreset(_mode);
-            _onBattery = _isAlly || _overlayBattery == 1 || SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Online;
             ApplySensorFlags();
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             HardwareControl.ResetCPUPowerCounter();
