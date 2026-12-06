@@ -1,4 +1,5 @@
-﻿using GHelper.Gpu;
+﻿using GHelper.AnimeMatrix;
+using GHelper.Gpu;
 using GHelper.Helpers;
 using GHelper.Input;
 using GHelper.Peripherals;
@@ -932,6 +933,13 @@ namespace GHelper.USB
         public static void ApplyRearLight()
         {
             if (!AppConfig.HasRearLight()) return;
+
+            // A Slash-GUI session on the LampArray backend yields:
+            // applying a rear light mode takes the bar back (the
+            // session's writers go quiet and the strip is released
+            // before the mode below is applied). No-op when no
+            // session is active.
+            SlashDeviceRear.YieldActive();
 
             RearMode = (AuraMode)AppConfig.Get("rear_mode");
             SetRearColor(AppConfig.Get("rear_color"));

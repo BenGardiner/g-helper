@@ -37,6 +37,10 @@ public static class RearLampArray
     static Color[] sent = Array.Empty<Color>();
     static bool[] sentValid = Array.Empty<bool>();
 
+    // Normalised position (0..1) of each lamp along the strip,
+    // in frame order, projected from the measured positions.
+    static double[] stripPos = Array.Empty<double>();
+
     // Frame positions in up-slash travel order: the order in which
     // a sweep that fills the strip upward visits the lamps, lower
     // end first — frame positions ascending, which on this strip
@@ -64,6 +68,10 @@ public static class RearLampArray
 
     // Frame positions in up-slash travel order (see upOrder above).
     public static int[] UpOrder => upOrder;
+
+    // Normalised measured position (0..1) of each lamp along the
+    // strip, in frame (physical) order. See ReadLamps.
+    public static double[] StripPositions => stripPos;
 
     public static bool Available
     {
@@ -168,6 +176,23 @@ public static class RearLampArray
         // strip from one end to the other.
         found.Sort((a, b) => a.X != b.X ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
         order = found.Select(l => l.Id).ToArray();
+
+        // Normalised position of each lamp along the strip, in
+        // frame order: the projection of the measured (X, Y) onto
+        // the segment from the first lamp to the last, scaled to
+        // 0..1. Consumers resampling a foreign-resolution frame
+        // onto this strip (the Slash GUI backend) interpolate
+        // against these measured positions rather than assuming
+        // even spacing.
+        stripPos = new double[found.Count];
+        if (found.Count > 1)
+        {
+            double x0 = found[0].X, y0 = found[0].Y;
+            double dx = found[found.Count - 1].X - x0, dy = found[found.Count - 1].Y - y0;
+            double len2 = dx * dx + dy * dy;
+            for (int i = 0; i < found.Count; i++)
+                stripPos[i] = len2 > 0 ? Math.Clamp(((found[i].X - x0) * dx + (found[i].Y - y0) * dy) / len2, 0, 1) : 0;
+        }
         // Up-slash travel order (see the upOrder field comment):
         // frame positions ascending — lamp 0 is painted first and
         // the frontier climbs the slash as seen from behind.
@@ -279,6 +304,44 @@ public static class RearLampArray
             sentValid[id] = true;
         }
         return true;
+    }
+
+    // Resample a monochrome brightness frame of any resolution
+    // (one byte per position, positions spread evenly over 0..1)
+    // onto this strip and tint it: each lamp takes the brightness
+    // interpolated at its measured normalised position, scaled
+    // into the tint colour's channels. Returns null when the
+    // strip is unavailable or the input is empty. This is the
+    // frame mapping the Slash GUI backend (SlashDeviceRear)
+    // renders through; it lives here because the strip's
+    // geometry does.
+    public static Color[]? BuildTintedFrame(byte[] mono, Color tint)
+    {
+        if (!Available || mono.Length == 0) return null;
+        var frame = new Color[order.Length];
+        for (int j = 0; j < order.Length; j++)
+        {
+            double t = stripPos.Length == order.Length ? stripPos[j]
+                : order.Length == 1 ? 0 : (double)j / (order.Length - 1);
+            double v = SampleMono(mono, t);
+            frame[j] = Color.FromArgb(
+                (int)(tint.R * v / 255.0),
+                (int)(tint.G * v / 255.0),
+                (int)(tint.B * v / 255.0));
+        }
+        return frame;
+    }
+
+    // Linear interpolation of the source frame at normalised
+    // position t: source sample i sits at i / (Length - 1).
+    static double SampleMono(byte[] mono, double t)
+    {
+        if (mono.Length == 1) return mono[0];
+        double x = Math.Clamp(t, 0, 1) * (mono.Length - 1);
+        int i = (int)Math.Floor(x);
+        if (i >= mono.Length - 1) return mono[mono.Length - 1];
+        double f = x - i;
+        return mono[i] + (mono[i + 1] - mono[i]) * f;
     }
 }
 
