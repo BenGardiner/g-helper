@@ -1,4 +1,5 @@
 ﻿using GHelper.Helpers;
+using GHelper.USB;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -53,17 +54,26 @@ namespace GHelper.AnimeMatrix
         public AniMatrixControl(SettingsForm settingsForm)
         {
             settings = settingsForm;
-            if (!AppConfig.IsSlash() && !AppConfig.IsAnimeMatrix()) return;
-            
+            if (!AppConfig.IsSlash() && !AppConfig.IsAnimeMatrix() && !RearLampArray.Available) return;
+
             try
             {
                 if (AppConfig.IsSlash())
                 {
                     deviceSlash = SlashDevice.Detect();
                 }
-                else
+                else if (AppConfig.IsAnimeMatrix())
                 {
                     deviceMatrix = new AnimeMatrixDevice();
+                }
+                else
+                {
+                    // No AniMatrix hardware, but a LampArray rear
+                    // light bar is present (ROG Flow Z13): the
+                    // Slash GUI drives it through the compat
+                    // backend instead. Presence is probed from
+                    // the device itself, not the model string.
+                    deviceSlash = new SlashDeviceRear();
                 }
 
                 matrixTimer = new System.Timers.Timer(100);
@@ -117,6 +127,12 @@ namespace GHelper.AnimeMatrix
                 else
                 {
                     deviceSlash.SetEnabled(true);
+
+                    // The LampArray bar is shared with the rear
+                    // Aura modes: driving it from the Slash GUI
+                    // takes it over from the rear Synthwave
+                    // animator (which stops and releases it).
+                    if (deviceSlash is SlashDeviceRear) Aura.StopRearSynthwave();
 
                     switch ((SlashMode)running)
                     {
