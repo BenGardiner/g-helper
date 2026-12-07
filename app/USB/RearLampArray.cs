@@ -30,6 +30,14 @@ public static class RearLampArray
     static bool failLogged;
     static bool controlled;
 
+    // Wall-clock bookkeeping for the two recovery paths below. Wall
+    // clock on purpose: it advances across a suspend, which is
+    // precisely the gap both paths guard (tick counts do not).
+    static DateTime lastFrameUtc; // last SetLamps call
+    static DateTime failUtc;      // last write failure
+    const int GapRevalidateMs = 2000; // silence after which device-state claims are re-validated
+    const int RetryCooldownMs = 5000; // delay before a failed device is re-probed
+
     // Lamp IDs in physical order along the strip (sorted by the
     // device-reported positions), plus the last frame handed to the
     // device, indexed by lamp ID, for per-lamp change batching.
@@ -77,9 +85,33 @@ public static class RearLampArray
     {
         get
         {
+            // A failed device is not failed forever: once the retry
+            // cooldown has passed, re-probe. A transient failure —
+            // classically the first write after a long suspend, on a
+            // stream the USB reset / re-enumeration invalidated —
+            // used to latch `broken` for the whole session and
+            // collapse the rear Synthwave wipe to its whole-strip
+            // temporal fallback (one uniform colour cycling through
+            // the frontier fade) until the app restarted: the glitch
+            // the owner filmed on MANIFOLD after a long suspend
+            // (2026-12-07).
+            if (broken && failUtc != default && DateTime.UtcNow - failUtc >= TimeSpan.FromMilliseconds(RetryCooldownMs))
+                Reprobe();
             if (!probed) Probe();
             return !broken && device != null && order.Length > 0;
         }
+    }
+
+    static void Reprobe()
+    {
+        broken = false;
+        probed = false;
+        controlled = false;
+        try { stream?.Dispose(); } catch { }
+        stream = null;
+        device = null;
+        order = Array.Empty<int>();
+        Probe();
     }
 
     static void Probe()
@@ -216,7 +248,11 @@ public static class RearLampArray
             Logger.WriteLine($"RearLampArray: write error {ex.Message}");
             stream = null;
             controlled = false;
-            broken = true; // animator falls back to the Aura path for the rest of the session
+            broken = true; // animator falls back to the Aura path until the retry cooldown in Available re-probes
+            failUtc = DateTime.UtcNow;
+            // Whatever the device shows now is unknown; a recovered
+            // driver must repaint in full, not delta against this cache.
+            for (int i = 0; i < sentValid.Length; i++) sentValid[i] = false;
             s.Dispose();
         }
     }
@@ -249,6 +285,32 @@ public static class RearLampArray
     public static bool SetLamps(Color[] frame)
     {
         if (!Available || frame.Length != order.Length) return false;
+
+        // A long silence between frames — a suspend, a locked
+        // session, a stalled timer — voids every host-side claim
+        // about the device: while the host was away the controller
+        // may have lost power, reset, or re-enumerated, taking its
+        // lamp state and host-control mode with it, and the open
+        // stream may be stale. Re-validate before trusting the
+        // change cache: drop the stream (Reopen reopens it against
+        // the device as it now enumerates), re-take control below,
+        // and repaint in full. In normal running frames arrive
+        // every 50 ms, so this never fires spuriously; the single
+        // full repaint after a genuine gap is the sanctioned
+        // exception to delta-only writes.
+        var now = DateTime.UtcNow;
+        if (lastFrameUtc != default && (now - lastFrameUtc).TotalMilliseconds > GapRevalidateMs)
+        {
+            Logger.WriteLine("RearLampArray: frame gap, re-validating device state");
+            controlled = false;
+            for (int i = 0; i < sentValid.Length; i++) sentValid[i] = false;
+            try { stream?.Dispose(); } catch { }
+            stream = null;
+            var fresh = FindDevice();
+            if (fresh != null) device = fresh;
+        }
+        lastFrameUtc = now;
+
         if (!Reopen()) return false;
         if (!controlled) Control();
         if (!controlled) return false;
