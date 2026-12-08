@@ -10,6 +10,16 @@ public static class AppConfig
 
     private static string configFile;
     private static string fallbackConfigFile;
+    private static bool portableConfig;
+
+    // The folder this session reads and writes its config in: the directory
+    // of the resolved config file. With a data-folder hand-off (DataFolder)
+    // this is the calling user's folder, not this process account's.
+    public static string DataFolderPath => Path.GetDirectoryName(configFile);
+
+    // True when the config lives next to the exe (portable layout). That file
+    // is already shared by every account, so relaunches need no hand-off.
+    public static bool IsPortableConfig => portableConfig;
 
     private static Dictionary<string, object> config = new Dictionary<string, object>();
     private static System.Timers.Timer timer = new System.Timers.Timer(2000) { AutoReset = false };
@@ -32,9 +42,21 @@ public static class AppConfig
 
         fallbackConfigFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GHelper", configName);
 
-        configFile = File.Exists(startupConfig) ? startupConfig
-        : ProcessHelper.IsRunningAsSystem() && File.Exists(fallbackConfigFile) ? fallbackConfigFile
-        : Path.Combine(appPath, configName);
+        // Config hand-off (fork addition): when the relaunch that started
+        // this process carried the calling user's data folder, it wins over
+        // every local rule - the elevated instance must keep using the
+        // caller's config for its whole session, not the admin profile's.
+        if (DataFolder.Override is not null)
+        {
+            configFile = Path.Combine(DataFolder.Override, configName);
+        }
+        else
+        {
+            configFile = File.Exists(startupConfig) ? startupConfig
+            : ProcessHelper.IsRunningAsSystem() && File.Exists(fallbackConfigFile) ? fallbackConfigFile
+            : Path.Combine(appPath, configName);
+            portableConfig = File.Exists(startupConfig);
+        }
 
         Directory.CreateDirectory(Path.GetDirectoryName(configFile));
 
@@ -241,6 +263,21 @@ public static class AppConfig
         Write();
     }
 
+    public static void Set(string name, Color[] colors)
+    {
+        Set(name, string.Join(",", colors.Select(c => c.ToArgb().ToString("x8"))));
+    }
+
+    public static Color[] GetColors(string name, int count, Color fill)
+    {
+        Color[] colors = Enumerable.Repeat(fill, count).ToArray();
+        string[] stored = GetString(name)?.Split(',') ?? [];
+        for (int i = 0; i < count && i < stored.Length; i++)
+            if (int.TryParse(stored[i], System.Globalization.NumberStyles.HexNumber, null, out int argb))
+                colors[i] = Color.FromArgb(argb);
+        return colors;
+    }
+
     public static void Remove(string name)
     {
         lock (configLock) config.Remove(name);
@@ -405,6 +442,11 @@ public static class AppConfig
         return ContainsModel("TUF") || ContainsModel("TX Gaming") || ContainsModel("TX Air");
     }
 
+    public static bool IsFNNumpad()
+    {
+        return IsTUF() && !ContainsModel("FA401W");
+    }
+
     public static bool IsProArt()
     {
         return ContainsModel("ProArt");
@@ -449,7 +491,7 @@ public static class AppConfig
     // G14 2020 has no aura, but media keys instead
     public static bool NoAura()
     {
-        return (ContainsModel("GA401I") && !ContainsModel("GA401IHR")) || ContainsModel("GA502IU") || ContainsModel("HN7306") || ContainsModel("H7606") || ContainsModel("M6500X");
+        return (ContainsModel("GA401I") && !ContainsModel("GA401IHR")) || ContainsModel("GA502IU") || ContainsModel("HN7306") || ContainsModel("H760") || ContainsModel("H740") || ContainsModel("M6500X");
     }
 
     public static bool MediaKeys()
@@ -465,6 +507,11 @@ public static class AppConfig
     public static bool IsSleepBacklight()
     {
         return ContainsModel("FA617") || ContainsModel("FX507") || ContainsModel("FA507") || ContainsModel("FA401");
+    }
+
+    public static bool IsNoBacklightSave()
+    {
+        return ContainsModel("FA401K");
     }
 
     public static bool IsAnimeMatrix()
@@ -489,7 +536,7 @@ public static class AppConfig
 
     public static bool IsOLED()
     {
-        return ContainsModel("OLED") || IsSlash() || ContainsModel("M7600") || ContainsModel("UX64") || ContainsModel("UX34") || ContainsModel("UX53") || ContainsModel("K360") || ContainsModel("X150") || ContainsModel("M340") || ContainsModel("M350") || ContainsModel("K650") || ContainsModel("UM53") || ContainsModel("K660") || ContainsModel("UX84") || ContainsModel("M650") || ContainsModel("M550") || ContainsModel("M540") || ContainsModel("K340") || ContainsModel("K350") || ContainsModel("M140") || ContainsModel("S540") || ContainsModel("S550") || ContainsModel("M7400") || ContainsModel("N650") || ContainsModel("HN7306") || ContainsModel("H760") || ContainsModel("UX5406") || ContainsModel("M5606") || ContainsModel("X513") || ContainsModel("N7400") || ContainsModel("UX760") || ContainsModel("Q530VJ") || ContainsModel("TP3407") || ContainsModel("HT7407") || ContainsModel("3607") || _oledFromRegistry.Value;
+        return ContainsModel("OLED") || IsSlash() || ContainsModel("M7600") || ContainsModel("UX64") || ContainsModel("UX34") || ContainsModel("UX53") || ContainsModel("K360") || ContainsModel("X150") || ContainsModel("M340") || ContainsModel("M350") || ContainsModel("K650") || ContainsModel("UM53") || ContainsModel("K660") || ContainsModel("UX84") || ContainsModel("M650") || ContainsModel("M550") || ContainsModel("M540") || ContainsModel("K340") || ContainsModel("K350") || ContainsModel("M140") || ContainsModel("S540") || ContainsModel("S550") || ContainsModel("M7400") || ContainsModel("N650") || ContainsModel("HN7306") || ContainsModel("H760") || ContainsModel("H740") || ContainsModel("UX5406") || ContainsModel("M5606") || ContainsModel("X513") || ContainsModel("N7400") || ContainsModel("UX760") || ContainsModel("Q530VJ") || ContainsModel("TP3407") || ContainsModel("HT7407") || ContainsModel("3607") || _oledFromRegistry.Value;
     }
 
     private static readonly Lazy<bool> _oledFromRegistry = new(() =>
@@ -519,7 +566,7 @@ public static class AppConfig
 
     public static bool IsELMB()
     {
-        return ContainsModel("G835LX") || ContainsModel("G835LWG");
+        return ContainsModel("G835LXG") || ContainsModel("G835LWG");
     }
 
     public static bool IsStandardForceFix()
@@ -549,7 +596,7 @@ public static class AppConfig
 
     public static bool IsNoDirectRGB()
     {
-        return ContainsModel("GA503") || ContainsModel("G533Q") || ContainsModel("GU502") || IsSlash();
+        return ContainsModel("GA503") || ContainsModel("GU502") || IsSlash();
     }
 
     public static bool IsStrixNumpad()
@@ -614,7 +661,7 @@ public static class AppConfig
 
     public static bool DynamicBoost15()
     {
-        return ContainsModel("FX507ZC4") || ContainsModel("GA403UM") || ContainsModel("GU605CP") || ContainsModel("FX608J") || ContainsModel("FX608L") || ContainsModel("FA608U") || ContainsModel("FA608P") ||
+        return ContainsModel("FX507ZC4") || ContainsModel("GA403UM") || ContainsModel("GA403UH") || ContainsModel("GU605CP") || ContainsModel("FX608J") || ContainsModel("FX608L") || ContainsModel("FA608U") || ContainsModel("FA608P") ||
         ContainsModel("FA401K") || ContainsModel("FA401UM") || ContainsModel("FA401UH") ||
         ContainsModel("GA403GM") || ContainsModel("GU405AM") || ContainsModel("GU405AP") || ContainsModel("GU606AM") || ContainsModel("GU606AP");
     }
@@ -696,7 +743,7 @@ public static class AppConfig
 
     public static bool NoGpu()
     {
-        return Is("no_gpu") || ContainsModel("UX540") || ContainsModel("M560") || ContainsModel("GZ302") || IsOnlyAIMAX();
+        return Is("no_gpu") || ContainsModel("UX540") || ContainsModel("UX5606") || ContainsModel("M560") || ContainsModel("GZ302") || IsOnlyAIMAX();
     }
 
     public static bool IsOnlyAIMAX()
@@ -791,7 +838,7 @@ public static class AppConfig
 
     public static bool IsForceMiniled()
     {
-        return ContainsModel("G834JYR") || ContainsModel("G834JZR") || ContainsModel("G634JZR") || ContainsModel("G835L") || ContainsModel("G635L") || Is("force_miniled");
+        return ContainsModel("G834JYR") || ContainsModel("G834JZR") || ContainsModel("G634JZR") || ContainsModel("G634JYR") || ContainsModel("G835L") || ContainsModel("G635L") || Is("force_miniled");
     }
 
     public static bool IsKeystone()
