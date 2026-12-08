@@ -39,6 +39,32 @@ namespace GHelper
 
             LoadFlags();
 
+            // On the LampArray rear backend (the ROG Flow Z13's bar
+            // driven through the Slash GUI) every device-flag toggle
+            // in this form is an AniMatrix controller NVRAM record
+            // with no equivalent on the rear hardware: the backend
+            // reads them back as off and drops the writes
+            // (SlashDeviceRear). Grey them out so the form tells
+            // the truth (owner ruling, 2026-12-08). The interval
+            // slider is inert there too — it is a device-side
+            // animation parameter, and the software-rendered modes
+            // pace themselves — so it is disabled as well. On a
+            // real AniMatrix device nothing in this form changes.
+            if (slash is SlashDeviceRear)
+            {
+                checkBoot.Enabled = false;
+                checkSleepAnimation.Enabled = false;
+                comboSleepPattern.Enabled = false;
+                checkLowBattery.Enabled = false;
+                checkBatteryLevel.Enabled = false;
+                checkPowerSaving.Enabled = false;
+                comboDim.Enabled = false;
+                checkAutoOff.Enabled = false;
+                checkLidOff.Enabled = false;
+                sliderInterval.Enabled = false;
+                labelInterval.Enabled = false;
+            }
+
             checkAutoOff.CheckedChanged += CheckAutoOff_CheckedChanged;
             checkLidOff.CheckedChanged += CheckLidOff_CheckedChanged;
 
