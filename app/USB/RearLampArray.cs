@@ -26,6 +26,7 @@ public static class RearLampArray
     static byte ridBase;
     static int featLen;
     static bool probed;
+    static bool probeFailed; // a device was found but could not be read — worth retrying, unlike an absent device
     static bool broken;
     static bool failLogged;
     static bool controlled;
@@ -97,26 +98,73 @@ public static class RearLampArray
             // (2026-12-07).
             if (broken && failUtc != default && DateTime.UtcNow - failUtc >= TimeSpan.FromMilliseconds(RetryCooldownMs))
                 Reprobe();
-            if (!probed) Probe();
+            if (!probed && !Probe() && probeFailed)
+            {
+                // Present but unreadable: retry on the write-failure
+                // cooldown rather than latching "probed" for the
+                // whole session (the pre-recovery behaviour, which
+                // made a transient probe failure at startup a
+                // permanent one).
+                broken = true;
+                failUtc = DateTime.UtcNow;
+            }
             return !broken && device != null && order.Length > 0;
         }
     }
 
     static void Reprobe()
     {
-        broken = false;
-        probed = false;
+        // Commit only on success. The first recovery attempt
+        // (PR #34) cleared `broken` and emptied `order` BEFORE
+        // probing, so a single failed re-probe — a transient
+        // Open() refusal in the re-enumeration window is all it
+        // takes — destroyed the last-known-good geometry AND
+        // disarmed the retry latch (a failed probe never sets
+        // `broken`), leaving the LampArray path dead for the
+        // whole session and the Slash backend rendering nothing:
+        // an always-black bar that no UI action could revive.
+        // Snapshot the good state, probe, and on failure restore
+        // it and re-arm the cooldown so recovery keeps retrying
+        // until it lands.
+        var keepOrder = order;
+        var keepStripPos = stripPos;
+        var keepUpOrder = upOrder;
+        var keepSent = sent;
+        var keepSentValid = sentValid;
+        var keepDevice = device;
+
         controlled = false;
         try { stream?.Dispose(); } catch { }
         stream = null;
         device = null;
         order = Array.Empty<int>();
-        Probe();
+
+        if (Probe())
+        {
+            broken = false;
+        }
+        else
+        {
+            order = keepOrder;
+            stripPos = keepStripPos;
+            upOrder = keepUpOrder;
+            sent = keepSent;
+            sentValid = keepSentValid;
+            device = keepDevice;
+            broken = true;
+            failUtc = DateTime.UtcNow;
+            Logger.WriteLine("RearLampArray: re-probe failed, will retry");
+        }
     }
 
-    static void Probe()
+    // Returns true when the strip was probed and its lamps read.
+    // Sets probeFailed when a device was found but could not be
+    // read (transient — worth a retry); an absent device is a
+    // stable fact and leaves probeFailed false.
+    static bool Probe()
     {
         probed = true;
+        probeFailed = false;
         device = FindDevice();
         if (device != null && Reopen())
         {
@@ -126,15 +174,16 @@ public static class RearLampArray
 
         if (order.Length == 0)
         {
+            probeFailed = device != null;
             stream?.Dispose();
             stream = null;
             device = null;
             Logger.WriteLine("RearLampArray: not available");
+            return false;
         }
-        else
-        {
-            Logger.WriteLine($"RearLampArray: rid=0x{ridBase:X2} feat={featLen} lamps={order.Length}");
-        }
+
+        Logger.WriteLine($"RearLampArray: rid=0x{ridBase:X2} feat={featLen} lamps={order.Length}");
+        return true;
     }
 
     static HidDevice? FindDevice()
@@ -271,10 +320,25 @@ public static class RearLampArray
     // Hand the strip back to firmware (autonomous mode). The caller
     // re-applies the configured rear mode on the Aura face, which is
     // what owns the strip whenever the animator is not running.
+    //
+    // Unconditional on purpose: `controlled` is this process's
+    // memory of having taken control, but the device's latch
+    // outlives the process — an instance that died mid-session
+    // (an exe swap on install, a crash, a kill) leaves the strip
+    // in host-control mode, and a fresh process whose flag reads
+    // "not controlled" would otherwise never hand the strip back,
+    // stranding it dark while the Aura face writes to a device
+    // that is not the output owner. Sending the autonomous-on
+    // report to a strip that is already autonomous is harmless,
+    // so release whenever the device can be reached at all.
     public static void Release()
     {
-        if (!controlled) return;
-        if (Reopen()) Send(new byte[] { RidControl, 0x01 });
+        if (device == null) device = FindDevice();
+        if (device != null)
+        {
+            if (featLen == 0) featLen = device.GetMaxFeatureReportLength();
+            if (Reopen()) Send(new byte[] { RidControl, 0x01 });
+        }
         controlled = false;
         for (int i = 0; i < sentValid.Length; i++) sentValid[i] = false;
     }
@@ -302,12 +366,35 @@ public static class RearLampArray
         if (lastFrameUtc != default && (now - lastFrameUtc).TotalMilliseconds > GapRevalidateMs)
         {
             Logger.WriteLine("RearLampArray: frame gap, re-validating device state");
-            controlled = false;
-            for (int i = 0; i < sentValid.Length; i++) sentValid[i] = false;
-            try { stream?.Dispose(); } catch { }
-            stream = null;
+            // Re-validate on a CANDIDATE stream: the pre-gap
+            // stream is disposed only once its replacement is
+            // open. The first version of this recovery disposed
+            // the working stream first, so a transient Open()
+            // refusal in the re-enumeration window dropped the
+            // frame outright — on a one-shot write (a Slash
+            // static pick, a battery-level tick, both of which
+            // always arrive after a gap) the strip simply never
+            // changed. Now a failed reopen degrades to the
+            // pre-gap stream and the frame is attempted anyway;
+            // if that stream is truly dead, Send's own failure
+            // path latches `broken` and the cooldown recovery
+            // takes over. Either way the change cache is void:
+            // repaint in full.
             var fresh = FindDevice();
-            if (fresh != null) device = fresh;
+            HidStream? candidate = null;
+            if (fresh != null)
+            {
+                try { candidate = fresh.Open(); }
+                catch (Exception ex) { Logger.WriteLine($"RearLampArray: revalidation open failed {ex.Message}"); }
+            }
+            if (candidate != null)
+            {
+                try { stream?.Dispose(); } catch { }
+                stream = candidate;
+                device = fresh;
+                controlled = false;
+            }
+            for (int i = 0; i < sentValid.Length; i++) sentValid[i] = false;
         }
         lastFrameUtc = now;
 
