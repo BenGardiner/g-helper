@@ -1005,10 +1005,26 @@ namespace GHelper.USB
         static RearSynthwaveWipe? rearSynthwaveWipe;
         static Color rearSynthwaveColor = Color.Empty;
 
-        static void StartRearSynthwave()
+        // Output intensity of the running wipe session, applied
+        // to each frame in WriteRearSynthwaveFrame. The rear
+        // Aura path always runs at full intensity (1.0). A
+        // session started from the Slash GUI (the Synthwave
+        // SlashMode on the rear backend, a fork extra) passes
+        // the Slash brightness level as a fraction — Dim 1/3,
+        // Medium 2/3, Bright 1 — the same scale the other
+        // software-rendered Slash modes render at
+        // (brightness * 85.333 of 255). The wipe's own colours,
+        // timing and direction are never touched by this: the
+        // frame is dimmed as a whole on the way out.
+        static double rearSynthwaveIntensity = 1.0;
+
+        public static void StartRearSynthwave(double intensity = 1.0)
         {
             lock (rearSynthwaveLock)
             {
+                // The latest starter's intensity wins, even when
+                // the wipe itself keeps running uninterrupted.
+                rearSynthwaveIntensity = intensity;
                 if (rearSynthwaveActive) return; // already running: keep the wipe continuous
                 rearSynthwaveActive = true;
                 // The wipe geometry comes from the strip itself
@@ -1043,6 +1059,7 @@ namespace GHelper.USB
             {
                 rearSynthwaveActive = false;
                 rearSynthwaveWipe = null;
+                rearSynthwaveIntensity = 1.0;
             }
             rearTimer?.Stop();
             // Hand the strip back to firmware control; the caller
@@ -1114,6 +1131,18 @@ namespace GHelper.USB
                 if (c.R != 0 || c.G != 0 || c.B != 0) { anyLit = true; break; }
             if (!anyLit) return;
 
+            // Slash-GUI sessions run dimmed by the Slash
+            // brightness level (see StartRearSynthwave); the
+            // check above stays on the wipe's own frame, whose
+            // states are never all-black at any intensity.
+            double intensity;
+            lock (rearSynthwaveLock) intensity = rearSynthwaveIntensity;
+            if (intensity < 1.0)
+            {
+                for (int i = 0; i < frame.Length; i++) frame[i] = ScaleRearSynthwaveColor(frame[i], intensity);
+                paint = ScaleRearSynthwaveColor(paint, intensity);
+            }
+
             if (RearLampArray.Available)
             {
                 if (RearLampArray.SetLamps(frame)) return;
@@ -1133,6 +1162,9 @@ namespace GHelper.USB
             int _speed = (Speed == AuraSpeed.Normal) ? 0xeb : (Speed == AuraSpeed.Fast) ? 0xf5 : 0xe1;
             AsusHid.Write(new List<byte[]> { AuraMessage(AuraMode.AuraStatic, paint, paint, _speed), MESSAGE_SET, MESSAGE_APPLY }, "Rear", AsusHid.REAR_LIGHT_PIDS);
         }
+
+        static Color ScaleRearSynthwaveColor(Color c, double intensity) =>
+            Color.FromArgb((int)(c.R * intensity), (int)(c.G * intensity), (int)(c.B * intensity));
 
         public static void ApplyAura()
         {
