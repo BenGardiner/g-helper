@@ -31,7 +31,17 @@ namespace GHelper.AnimeMatrix
         BatteryLevel,
         Audio,
         Dark,
-        AudioSpectrum
+        AudioSpectrum,
+        // Fork extra — not an AniMatrix mode. The rear light
+        // bar's Synthwave wipe (Aura.StartRearSynthwave),
+        // offered by the Slash GUI only when the LampArray
+        // rear backend (SlashDeviceRear) is the active Slash
+        // device; on real AniMatrix hardware it is greyed out
+        // in the running-mode combo and a stored selection
+        // converges to Static. Appended last so every stored
+        // matrix_running value keeps its meaning; it has no
+        // entry in modeCodes and is never sent to a controller.
+        Synthwave
     }
 
     public class SlashPacket : Packet
@@ -84,7 +94,12 @@ namespace GHelper.AnimeMatrix
 
             { SlashMode.BatteryLevel, Properties.Strings.SlashBatteryLevel},
             { SlashMode.Audio, Properties.Strings.MatrixAudio},
-            { SlashMode.Dark, "Dark"}
+            { SlashMode.Dark, "Dark"},
+
+            // Fork extra, rear backend only (see the enum). The
+            // combo is filled from this list in order; the entry
+            // sits at the end, matching the enum append.
+            { SlashMode.Synthwave, "Synthwave"}
 
         };
 
