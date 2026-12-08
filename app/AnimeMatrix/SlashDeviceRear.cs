@@ -32,6 +32,14 @@ namespace GHelper.AnimeMatrix
     //   go dark on this path, unlike the rear Synthwave wipe,
     //   whose all-black refusal lives in its own writer in
     //   Aura.cs, not in the shared SetLamps).
+    // - Synthwave (SlashMode.Synthwave, a fork extra appended to
+    //   the enum) is the rear Synthwave wipe offered as a Slash
+    //   running mode: AniMatrixControl dispatches it straight to
+    //   the wipe's own driver (Aura.StartRearSynthwave, scaled
+    //   by the Slash brightness level), so it never reaches this
+    //   backend's mode path — SetMode / SetOptions / Save never
+    //   see it. On real AniMatrix hardware the Settings combo
+    //   greys it out; this backend is the only one that runs it.
     // - The remaining modes (Bounce, Slash, Loading, BitStream,
     //   Transmission, Flow, Flux, Phantom, Spectrum, Hazard,
     //   Interfacing, Ramp, GameOver, Start, Buzzer, FX1-FX3 and
