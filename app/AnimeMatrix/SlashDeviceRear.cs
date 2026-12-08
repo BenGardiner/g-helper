@@ -69,6 +69,7 @@ namespace GHelper.AnimeMatrix
         SlashMode? pendingMode;
         bool optionsStatus;
         int optionsBrightness;
+        bool undeliveredLogged;
 
         public SlashDeviceRear() : base(0x193B)
         {
@@ -117,6 +118,7 @@ namespace GHelper.AnimeMatrix
                 // patterns use the user's current rear colour.
                 Aura.SetRearColor(AppConfig.Get("rear_color"));
                 sessionLive = true;
+                undeliveredLogged = false;
                 current = this;
             }
             else if (sessionLive)
@@ -254,7 +256,21 @@ namespace GHelper.AnimeMatrix
         {
             if (!sessionLive) return;
             var frame = RearLampArray.BuildTintedFrame(mono, Aura.RearColor);
-            if (frame is not null) RearLampArray.SetLamps(frame);
+            if (frame is null)
+            {
+                // The LampArray path is down (probe failed or the
+                // driver is in its recovery cooldown): the frame
+                // goes nowhere and the bar keeps whatever it had.
+                // Log it once per session — a Slash pick that
+                // renders nothing must not be silent in the log.
+                if (!undeliveredLogged)
+                {
+                    undeliveredLogged = true;
+                    Logger.WriteLine("SlashRear: frame not delivered — the LampArray strip is unavailable (driver recovery may still be pending)");
+                }
+                return;
+            }
+            RearLampArray.SetLamps(frame);
         }
     }
 }
