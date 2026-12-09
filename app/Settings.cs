@@ -201,7 +201,7 @@ namespace GHelper
             comboMatrixRunning.DropDownStyle = ComboBoxStyle.DropDownList;
 
             comboMatrix.DropDownClosed += ComboMatrix_SelectedValueChanged;
-            comboMatrixRunning.DropDownClosed += ComboMatrixRunning_SelectedValueChanged;
+            comboMatrixRunning.SelectionChangeCommitted += ComboMatrixRunning_SelectionChangeCommitted;
 
             buttonMatrix.Click += ButtonMatrix_Click;
 
@@ -1142,7 +1142,20 @@ namespace GHelper
             if (!matrixControl.IsSlash && matrixForm != null && matrixForm.Text != "") matrixForm.VisualiseMode();
         }
 
-        private void ComboMatrixRunning_SelectedValueChanged(object? sender, EventArgs e)
+        // Subscribed to SelectionChangeCommitted, NOT
+        // DropDownClosed: the close notification's order against
+        // the selection change is not guaranteed (CBN_SELCHANGE
+        // may arrive before or after CBN_CLOSEUP), so a handler
+        // reading SelectedIndex on close can act on the pre-pick
+        // selection — re-applying the incumbent mode as if it
+        // were the pick, which made every Slash pick converge to
+        // the stored mode (Synthwave, on the owner's machine) in
+        // both the combo display and the rendered mode.
+        // SelectionChangeCommitted fires only for a user-committed
+        // selection, with the pick already in SelectedIndex, and
+        // never for the programmatic sets in VisualiseMatrixRunning
+        // / the greying revert below.
+        private void ComboMatrixRunning_SelectionChangeCommitted(object? sender, EventArgs e)
         {
             if (matrixControl.IsSlash)
             {
@@ -1225,6 +1238,13 @@ namespace GHelper
         // the UI, the config and the bar agree.
         void InitSlashRearModeGreying()
         {
+            // RComboBox draws items itself while
+            // UseCustomTextPadding is set and never raises
+            // DrawItem, which left this greying dead code — the
+            // unsupported modes looked fully selectable. Clearing
+            // it for this combo lets OnDrawItem fall through to
+            // base, so the DrawItem handler below actually runs.
+            comboMatrixRunning.UseCustomTextPadding = false;
             comboMatrixRunning.DrawMode = DrawMode.OwnerDrawFixed;
             comboMatrixRunning.DrawItem += ComboMatrixRunning_DrawItemSlash;
             if (slashRearUnsupported.Contains((SlashMode)AppConfig.Get("matrix_running", 0)))
@@ -1243,6 +1263,9 @@ namespace GHelper
         // handler stores Static through the normal path.
         void InitSlashSynthwaveGreying()
         {
+            // See InitSlashRearModeGreying: without this the
+            // DrawItem greying handler never fires.
+            comboMatrixRunning.UseCustomTextPadding = false;
             comboMatrixRunning.DrawMode = DrawMode.OwnerDrawFixed;
             comboMatrixRunning.DrawItem += ComboMatrixRunning_DrawItemSlash;
             if ((SlashMode)AppConfig.Get("matrix_running", 0) == SlashMode.Synthwave)

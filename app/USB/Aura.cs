@@ -934,6 +934,19 @@ namespace GHelper.USB
         {
             if (!AppConfig.HasRearLight()) return;
 
+            // A live Slash-GUI session owns the bar: the Slash
+            // panel is its one live UI on the LampArray backend
+            // (the Rear Light panel is hidden there), and this
+            // method is reached by ambient re-applies (ApplyAura
+            // on power-source / performance-mode changes) that
+            // are not rear-light actions at all. Yielding here
+            // silently handed the bar back to the stored rear
+            // mode — restarting the rear Synthwave wipe over the
+            // user's Slash pick. An explicit rear-light change
+            // cannot occur while a session is live on this
+            // backend, so nothing is lost by standing down.
+            if (SlashDeviceRear.SessionLive) return;
+
             // A Slash-GUI session on the LampArray backend yields:
             // applying a rear light mode takes the bar back (the
             // session's writers go quiet and the strip is released
