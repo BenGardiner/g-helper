@@ -53,7 +53,11 @@ namespace GHelper.AnimeMatrix
     // Brightness: the Slash brightness level (Dim / Medium /
     // Bright) scales every frame on the way out as level / 3 —
     // the one scale every host-rendered mode on this backend now
-    // renders at (see SlashDeviceRear).
+    // renders at (see SlashDeviceRear). The power policy's
+    // battery-dim factor (SlashRearPower) composes on top of it
+    // while the machine is on battery, and the policy's
+    // suspension (backlight timeout / off on battery) stops the
+    // player outright — a suspended player emits nothing.
     //
     // Pace: the Slash form's interval setting, a device-side
     // parameter on AniMatrix hardware, is honoured here as a pace
@@ -140,9 +144,17 @@ namespace GHelper.AnimeMatrix
             Color[] frame;
             SlashMode tickMode;
             double tickScale;
+            double tickDim;
             lock (playerLock)
             {
                 if (!running) return;
+                // Suspended by the power policy (timeout blank /
+                // off on battery): emit nothing. The policy has
+                // already stopped the player and released the
+                // bar; this gate keeps the invariant local, so a
+                // tick that races the stop still cannot paint
+                // over the blank.
+                if (SlashRearPower.IsSuspended) return;
                 phase += TickMs / 1000.0 * paceScale;
                 if (!RearLampArray.Available) return;
                 // The backend's effective tint: an exactly-black
@@ -150,9 +162,13 @@ namespace GHelper.AnimeMatrix
                 // SlashDeviceRear.EffectiveTint), so a stored
                 // picker black cannot multiply this player to
                 // black the way it did before that fallback.
-                frame = Frame(mode, phase, RearLampArray.LampCount, RearLampArray.UpOrder, SlashDeviceRear.EffectiveTint, levelScale);
+                // The battery-dim factor (SlashRearPower)
+                // composes multiplicatively with the level scale:
+                // rendered = pattern x tint x (level / 3) x dim.
+                tickDim = SlashRearPower.BatteryDimFactor;
+                tickScale = levelScale * tickDim;
+                frame = Frame(mode, phase, RearLampArray.LampCount, RearLampArray.UpOrder, SlashDeviceRear.EffectiveTint, tickScale);
                 tickMode = mode;
-                tickScale = levelScale;
             }
 
             // Never emit an all-black frame: every pattern has a
@@ -174,9 +190,13 @@ namespace GHelper.AnimeMatrix
                     var raw = Aura.RearColor;
                     string cause = raw.R == 0 && raw.G == 0 && raw.B == 0
                         ? "the stored rear colour is black (RGB 0,0,0)"
-                        : tickScale <= 0
-                            ? "the brightness scale is zero"
-                            : "tint x pattern x brightness scale produced no lit lamp";
+                        : tickDim <= 0
+                            ? "the battery-dim factor is zero (slash_dim at 0% while on battery)"
+                            : tickScale <= 0
+                                ? "the brightness scale is zero"
+                                : tickDim < 1.0
+                                    ? "tint x pattern x brightness scale x battery dim produced no lit lamp"
+                                    : "tint x pattern x brightness scale produced no lit lamp";
                     Logger.WriteLine($"SlashRearAnim: {tickMode} frames are all-black and are being suppressed - {cause}; nothing is being sent to the strip");
                 }
                 return;

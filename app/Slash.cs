@@ -40,20 +40,29 @@ namespace GHelper
             LoadFlags();
 
             // On the LampArray rear backend (the ROG Flow Z13's bar
-            // driven through the Slash GUI) every device-flag toggle
-            // in this form is an AniMatrix controller NVRAM record
+            // driven through the Slash GUI) most device-flag toggles
+            // in this form are AniMatrix controller NVRAM records
             // with no equivalent on the rear hardware: the backend
             // reads them back as off and drops the writes
             // (SlashDeviceRear). Grey them out so the form tells
-            // the truth (owner ruling, 2026-12-08). The interval
-            // slider is a device-side animation parameter there
-            // too — except while one of the host-rendered
-            // animations (SlashRearAnimations) is the running
-            // mode: the animation player honours the interval as
-            // its pace control, so the slider stays live for
-            // those modes and is disabled for the rest (the other
-            // software-rendered modes pace themselves). On a real
-            // AniMatrix device nothing in this form changes.
+            // the truth (owner ruling, 2026-12-08). The two power
+            // settings are the exception: "Dim on low battery"
+            // (checkPowerSaving + comboDim) and "Disable on
+            // battery" (checkAutoOff) are host behaviour, and the
+            // rear backend implements them itself (SlashRearPower)
+            // — the flag and level persist in config there, and
+            // the checkbox reads the host state back — so those
+            // controls stay live on this backend. (The backlight
+            // timeout the same policy honours is set in Extra, not
+            // in this form.) The interval slider is a device-side
+            // animation parameter there too — except while one of
+            // the host-rendered animations (SlashRearAnimations) is
+            // the running mode: the animation player honours the
+            // interval as its pace control, so the slider stays
+            // live for those modes and is disabled for the rest
+            // (the other software-rendered modes pace themselves).
+            // On a real AniMatrix device nothing in this form
+            // changes.
             if (slash is SlashDeviceRear)
             {
                 checkBoot.Enabled = false;
@@ -61,9 +70,6 @@ namespace GHelper
                 comboSleepPattern.Enabled = false;
                 checkLowBattery.Enabled = false;
                 checkBatteryLevel.Enabled = false;
-                checkPowerSaving.Enabled = false;
-                comboDim.Enabled = false;
-                checkAutoOff.Enabled = false;
                 checkLidOff.Enabled = false;
                 if (!SlashRearAnimations.IsAnimation((SlashMode)AppConfig.Get("matrix_running", 0)))
                 {
