@@ -264,6 +264,17 @@ public static class RearLampArray
             catch { }
         }
 
+        // A lamp whose attributes read fails must not vanish
+        // silently: the attributes count is the device's own
+        // declaration, so a short enumeration is a fault, not a
+        // fact. Left silent, every consumer downstream — frame
+        // builders, the Slash backend's geometry — would ship a
+        // strip shorter than the device declares and nothing
+        // anywhere would say so. (The owner's unit reads all 11;
+        // the catch is wrong regardless of whether it fires.)
+        if (count > 0 && found.Count < count)
+            Logger.WriteLine($"RearLampArray: lamp enumeration short - attributes declare {count} lamps, only {found.Count} read; the short count is a fault, not a fact");
+
         // Physical order along the strip: positions rise monotonically
         // along the slash diagonal, so sorting by X (then Y) walks the
         // strip from one end to the other.

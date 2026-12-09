@@ -1,5 +1,6 @@
 using GHelper.AnimeMatrix.Communication;
 using GHelper.USB;
+using System.Drawing;
 
 namespace GHelper.AnimeMatrix
 {
@@ -32,6 +33,17 @@ namespace GHelper.AnimeMatrix
     //   go dark on this path, unlike the rear Synthwave wipe,
     //   whose all-black refusal lives in its own writer in
     //   Aura.cs, not in the shared SetLamps).
+    // - An exactly-black stored rear colour is treated as unset
+    //   (white) by this backend's tinted renderings — see
+    //   EffectiveTint. As a tint, black silently multiplied
+    //   every tinted mode to black (the owner's stored picker
+    //   black did exactly that, invisibly: the panel showing
+    //   the stored colour is hidden on this backend, and the
+    //   untinted wipe kept working). Dark mode and brightness
+    //   Off remain this backend's honest dark states. The
+    //   substitution is scoped to this backend's consumption:
+    //   Aura.RearColor is untouched, so the rear Aura face
+    //   still honours a picked black exactly as before.
     // - Synthwave (SlashMode.Synthwave, a fork extra appended to
     //   the enum) is the rear Synthwave wipe offered as a Slash
     //   running mode: AniMatrixControl dispatches it straight to
@@ -100,6 +112,8 @@ namespace GHelper.AnimeMatrix
     {
         static SlashDeviceRear? current;
         static bool inertLogged;
+        static bool blackTintLogged;
+        static int? tintLoggedRaw;
 
         bool sessionLive;
         SlashMode? pendingMode;
@@ -175,7 +189,19 @@ namespace GHelper.AnimeMatrix
                 // Refresh the tint from config at session start,
                 // the same read ApplyRearLight performs, so the
                 // patterns use the user's current rear colour.
-                Aura.SetRearColor(AppConfig.Get("rear_color"));
+                // Log the resolution (raw stored value -> RGB)
+                // whenever it changes: every black-bar report in
+                // this stack's history was a guessing game for
+                // want of exactly this line.
+                int raw = AppConfig.Get("rear_color");
+                Aura.SetRearColor(raw);
+                if (tintLoggedRaw != raw)
+                {
+                    tintLoggedRaw = raw;
+                    var tint = Aura.RearColor;
+                    Logger.WriteLine($"SlashRear: rear tint rear_color={raw} -> RGB({tint.R},{tint.G},{tint.B})");
+                }
+                blackTintLogged = false;
                 sessionLive = true;
                 undeliveredLogged = false;
                 current = this;
@@ -345,6 +371,38 @@ namespace GHelper.AnimeMatrix
             Logger.WriteLine("SlashRear: device settings (boot/sleep/battery animations, power saving, lid/battery behaviour) do not exist on the LampArray backend and are ignored");
         }
 
+        // The tint this backend's tinted renderings use: the
+        // stored rear colour (Aura.RearColor, refreshed from
+        // config at session start), except that an exactly-black
+        // stored colour — RGB (0,0,0) under any alpha — is
+        // treated as unset and renders white. As a tint, black
+        // is never an honest choice on this backend: Dark mode
+        // and brightness Off already express "dark", while a
+        // black tint multiplies every tinted mode (the six
+        // animations, Static, BatteryLevel, Audio) to black
+        // with no trace anywhere — which is how the owner's
+        // stored picker black blacked out the whole Slash panel
+        // while the untinted wipe kept working. Scoped to this
+        // backend's consumption only: Aura.RearColor itself is
+        // not modified, so the rear Aura face still honours a
+        // picked black exactly as before, and the wipe (which
+        // never reads the tint) is untouched. The substitution
+        // is logged once per session.
+        public static Color EffectiveTint
+        {
+            get
+            {
+                var tint = Aura.RearColor;
+                if (tint.R != 0 || tint.G != 0 || tint.B != 0) return tint;
+                if (!blackTintLogged)
+                {
+                    blackTintLogged = true;
+                    Logger.WriteLine("SlashRear: stored rear colour is black (RGB 0,0,0) - treating it as unset (white) for tinted Slash modes; Dark and brightness Off remain the dark states on this backend");
+                }
+                return Color.White;
+            }
+        }
+
         // applyLevelScale: the frame carries no brightness yet,
         // so the Slash level (level / 3, read live from config —
         // the same value AniMatrixControl dispatches on) is
@@ -363,7 +421,7 @@ namespace GHelper.AnimeMatrix
                         mono[i] = (byte)(mono[i] * scale);
                 }
             }
-            var frame = RearLampArray.BuildTintedFrame(mono, Aura.RearColor);
+            var frame = RearLampArray.BuildTintedFrame(mono, EffectiveTint);
             if (frame is null)
             {
                 // The LampArray path is down (probe failed or the

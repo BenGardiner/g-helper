@@ -42,10 +42,13 @@ namespace GHelper.AnimeMatrix
     // Colour: the motion patterns are intensity patterns rendered
     // through the tint the other software modes use (the user's
     // configured rear colour, white when unset — the arithmetic
-    // of RearLampArray.BuildTintedFrame). Spectrum is inherently
-    // chromatic and renders in full colour. Every pattern carries
-    // a non-zero floor, so no animation frame is ever all-black;
-    // Dark and brightness Off remain the only dark states.
+    // of RearLampArray.BuildTintedFrame), taken through the
+    // backend's effective tint, under which an exactly-black
+    // stored colour also counts as unset (SlashDeviceRear.
+    // EffectiveTint). Spectrum is inherently chromatic and
+    // renders in full colour. Every pattern carries a non-zero
+    // floor, so no animation frame is ever all-black; Dark and
+    // brightness Off remain the only dark states.
     //
     // Brightness: the Slash brightness level (Dim / Medium /
     // Bright) scales every frame on the way out as level / 3 —
@@ -76,6 +79,7 @@ namespace GHelper.AnimeMatrix
         static double phase;      // seconds, pace-scaled
         static double paceScale = 1.0;
         static double levelScale = 1.0;
+        static bool blackDropLogged;
 
         // Start (or restart) the player for a host-rendered
         // animation at a Slash brightness level (0..3) and
@@ -97,6 +101,7 @@ namespace GHelper.AnimeMatrix
                 phase = 0;
                 paceScale = interval <= 0 ? 1.0 : 2.0 / interval;
                 levelScale = Math.Clamp(brightness, 0, 3) / 3.0;
+                blackDropLogged = false;
                 running = true;
             }
             Logger.WriteLine($"SlashRearAnim: {animation} (host-rendered interpretation)");
@@ -111,8 +116,15 @@ namespace GHelper.AnimeMatrix
 
         public static void Stop()
         {
-            lock (playerLock) running = false;
+            SlashMode? stopped = null;
+            lock (playerLock)
+            {
+                if (running) stopped = mode;
+                running = false;
+            }
             timer?.Stop();
+            if (stopped is not null)
+                Logger.WriteLine($"SlashRearAnim: {stopped} stopped");
         }
 
         public static bool Running
@@ -126,23 +138,49 @@ namespace GHelper.AnimeMatrix
         public static void Tick()
         {
             Color[] frame;
+            SlashMode tickMode;
+            double tickScale;
             lock (playerLock)
             {
                 if (!running) return;
                 phase += TickMs / 1000.0 * paceScale;
                 if (!RearLampArray.Available) return;
-                frame = Frame(mode, phase, RearLampArray.LampCount, RearLampArray.UpOrder, Aura.RearColor, levelScale);
+                // The backend's effective tint: an exactly-black
+                // stored rear colour counts as unset there (see
+                // SlashDeviceRear.EffectiveTint), so a stored
+                // picker black cannot multiply this player to
+                // black the way it did before that fallback.
+                frame = Frame(mode, phase, RearLampArray.LampCount, RearLampArray.UpOrder, SlashDeviceRear.EffectiveTint, levelScale);
+                tickMode = mode;
+                tickScale = levelScale;
             }
 
             // Never emit an all-black frame: every pattern has a
             // non-zero floor, so an all-zero frame can only be a
             // zero brightness scale leaking through (brightness
             // Off stops the player instead of starting it, so this
-            // is a guard, not a path).
+            // is a guard, not a path). The drop is logged once per
+            // player session, with the cause named: this guard
+            // used to swallow the exact symptom — a running
+            // player emitting nothing — without a trace.
             bool anyLit = false;
             foreach (var c in frame)
                 if (c.R != 0 || c.G != 0 || c.B != 0) { anyLit = true; break; }
-            if (!anyLit) return;
+            if (!anyLit)
+            {
+                if (!blackDropLogged)
+                {
+                    blackDropLogged = true;
+                    var raw = Aura.RearColor;
+                    string cause = raw.R == 0 && raw.G == 0 && raw.B == 0
+                        ? "the stored rear colour is black (RGB 0,0,0)"
+                        : tickScale <= 0
+                            ? "the brightness scale is zero"
+                            : "tint x pattern x brightness scale produced no lit lamp";
+                    Logger.WriteLine($"SlashRearAnim: {tickMode} frames are all-black and are being suppressed - {cause}; nothing is being sent to the strip");
+                }
+                return;
+            }
 
             RearLampArray.SetLamps(frame);
         }
