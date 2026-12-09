@@ -44,6 +44,7 @@ namespace GHelper
         public Slash? slashForm;
         public Fans? fansForm;
         public Extra? extraForm;
+        public AuraKeys? auraKeysForm;
         public Updates? updatesForm;
         public Handheld? handheldForm;
         public OverlayConfig? overlayForm;
@@ -200,7 +201,7 @@ namespace GHelper
             comboMatrixRunning.DropDownStyle = ComboBoxStyle.DropDownList;
 
             comboMatrix.DropDownClosed += ComboMatrix_SelectedValueChanged;
-            comboMatrixRunning.DropDownClosed += ComboMatrixRunning_SelectedValueChanged;
+            comboMatrixRunning.SelectionChangeCommitted += ComboMatrixRunning_SelectionChangeCommitted;
 
             buttonMatrix.Click += ButtonMatrix_Click;
 
@@ -680,7 +681,7 @@ namespace GHelper
 
             var screen = Screen.FromControl(this);
             Left = screen.WorkingArea.Right - 10 - Width;
-            Top = screen.WorkingArea.Top - screen.Bounds.Top > screen.Bounds.Bottom - screen.WorkingArea.Bottom ? screen.WorkingArea.Top + 10 : screen.WorkingArea.Bottom - 10 - Height;
+            Top = Program.IsTaskbarTop() ? screen.WorkingArea.Top + 10 : screen.WorkingArea.Bottom - 10 - Height;
         }
 
         private void PanelBattery_MouseEnter(object? sender, EventArgs e)
@@ -812,6 +813,8 @@ namespace GHelper
                             GPUModeControl.suspended = false;
                             Thread.Sleep(1000);
                             if (!Program.SetAutoModes(wakeup: true)) BatteryControl.AutoBattery();
+                            Task.Delay(2000).ContinueWith(_ => InputDispatcher.InitFNLock());
+                            PeripheralsProvider.RestoreKeyboardLighting();
                             Program.hardwareOverlay?.ResumeForDisplayOn();
                             break;
                         case 2:
@@ -914,6 +917,17 @@ namespace GHelper
                 VisualiseIcon();
             };
             contextMenuStrip.Items.Add(bwIcon);
+
+            var modeIcon = new ToolStripMenuItem(Properties.Strings.TrayIconMode);
+            modeIcon.Margin = padding;
+            modeIcon.Checked = AppConfig.Is("icon_mode");
+            modeIcon.Click += (sender, args) =>
+            {
+                modeIcon.Checked = !modeIcon.Checked;
+                AppConfig.Set("icon_mode", modeIcon.Checked ? 1 : 0);
+                VisualiseIcon();
+            };
+            contextMenuStrip.Items.Add(modeIcon);
 
             contextMenuStrip.Items.Add("-");
 
@@ -1115,7 +1129,9 @@ namespace GHelper
         public void VisualiseMatrixRunning(int mode)
         {
             if (InvokeRequired) { Invoke(() => VisualiseMatrixRunning(mode)); return; }
-            comboMatrixRunning.SelectedIndex = mode;
+            comboMatrixRunning.SelectedIndex = matrixControl.IsSlash
+                ? SlashComboIndex((SlashMode)mode)
+                : mode;
         }
 
         public void SetMatrixRunning(int mode)
@@ -1126,10 +1142,145 @@ namespace GHelper
             if (!matrixControl.IsSlash && matrixForm != null && matrixForm.Text != "") matrixForm.VisualiseMode();
         }
 
-        private void ComboMatrixRunning_SelectedValueChanged(object? sender, EventArgs e)
+        // Subscribed to SelectionChangeCommitted, NOT
+        // DropDownClosed: the close notification's order against
+        // the selection change is not guaranteed (CBN_SELCHANGE
+        // may arrive before or after CBN_CLOSEUP), so a handler
+        // reading SelectedIndex on close can act on the pre-pick
+        // selection — re-applying the incumbent mode as if it
+        // were the pick, which made every Slash pick converge to
+        // the stored mode (Synthwave, on the owner's machine) in
+        // both the combo display and the rendered mode.
+        // SelectionChangeCommitted fires only for a user-committed
+        // selection, with the pick already in SelectedIndex, and
+        // never for the programmatic sets in VisualiseMatrixRunning
+        // / the greying revert below.
+        private void ComboMatrixRunning_SelectionChangeCommitted(object? sender, EventArgs e)
         {
-            SetMatrixRunning(comboMatrixRunning.SelectedIndex);
+            if (matrixControl.IsSlash)
+            {
+                var mode = SlashComboMode(comboMatrixRunning.SelectedIndex);
+
+                // Modes the active Slash device cannot run are
+                // greyed out in the combo (owner-drawn, see the
+                // Init*Greying methods) and cannot be selected:
+                // revert to the last supported mode and apply
+                // nothing. On the LampArray rear backend support
+                // is the backend's own predicate
+                // (SlashDeviceRear.RunsOnRearBackend: the
+                // software-rendered modes plus the host-rendered
+                // animation interpretations); on a real AniMatrix
+                // device it is Synthwave alone — a fork extra for
+                // the rear backend, which the AniMatrix controller
+                // cannot run.
+                bool unsupported = matrixControl.deviceSlash is SlashDeviceRear
+                    ? !SlashDeviceRear.RunsOnRearBackend(mode)
+                    : mode == SlashMode.Synthwave;
+                if (unsupported)
+                {
+                    comboMatrixRunning.SelectedIndex = SlashComboIndex((SlashMode)slashLastMode);
+                    return;
+                }
+                slashLastMode = (int)mode;
+                SetMatrixRunning((int)mode);
+            }
+            else
+            {
+                SetMatrixRunning(comboMatrixRunning.SelectedIndex);
+            }
             if (!matrixControl.IsSlash && comboMatrixRunning.SelectedIndex == (int)MatrixMode.Text && (matrixForm == null || !matrixForm.Visible)) ButtonMatrix_Click(sender, e);
+        }
+
+        // The Slash running-mode combo is filled from
+        // SlashDevice.Modes in dictionary order (InitMatrix),
+        // and the item index is NOT the SlashMode value for
+        // every entry: AudioSpectrum (22) is not offered at
+        // all, and the fork's Synthwave (23) is appended at
+        // the end of the enum, so it sits at item index 22.
+        // Slash selection and display go through this mapping;
+        // the Matrix modes keep index == value.
+        static readonly SlashMode[] slashComboModes = SlashDevice.Modes.Keys.ToArray();
+
+        static int SlashComboIndex(SlashMode mode) => Array.IndexOf(slashComboModes, mode);
+
+        static SlashMode SlashComboMode(int index) =>
+            index >= 0 && index < slashComboModes.Length ? slashComboModes[index] : SlashMode.Static;
+
+        // Slash modes the LampArray rear backend cannot run are
+        // the AniMatrix firmware animations it does not render:
+        // support is defined by the backend itself
+        // (SlashDeviceRear.RunsOnRearBackend — the software-
+        // rendered modes, the Synthwave fork extra it runs
+        // through the wipe driver, and the host-rendered
+        // animation interpretations of SlashRearAnimations), so
+        // the greying below and the selection revert above both
+        // consult that one predicate.
+
+        // The last Slash mode the active device can run (a
+        // SlashMode value), on whichever Slash device is active:
+        // the greying selection-revert returns to it.
+        int slashLastMode = (int)SlashMode.Static;
+
+        // Grey the unsupported modes in the Slash running-mode combo
+        // when the LampArray rear backend is the active Slash device
+        // (owner ruling, 2026-12-08: unsupported controls are greyed
+        // out, replacing PR #33's silent static substitution). If the
+        // stored running mode is one this backend cannot run, the
+        // combo is moved to Static — the frame the backend already
+        // substituted silently at apply time; the selection handler
+        // then converges the stored config to Static as well, so
+        // the UI, the config and the bar agree.
+        void InitSlashRearModeGreying()
+        {
+            // RComboBox draws items itself while
+            // UseCustomTextPadding is set and never raises
+            // DrawItem, which left this greying dead code — the
+            // unsupported modes looked fully selectable. Clearing
+            // it for this combo lets OnDrawItem fall through to
+            // base, so the DrawItem handler below actually runs.
+            comboMatrixRunning.UseCustomTextPadding = false;
+            comboMatrixRunning.DrawMode = DrawMode.OwnerDrawFixed;
+            comboMatrixRunning.DrawItem += ComboMatrixRunning_DrawItemSlash;
+            if (!SlashDeviceRear.RunsOnRearBackend((SlashMode)AppConfig.Get("matrix_running", 0)))
+                comboMatrixRunning.SelectedIndex = SlashComboIndex(SlashMode.Static);
+            slashLastMode = (int)SlashComboMode(comboMatrixRunning.SelectedIndex);
+        }
+
+        // Grey Synthwave in the Slash running-mode combo when a
+        // real AniMatrix device is the active Slash device: the
+        // mode is a fork extra that runs the rear light bar's
+        // wipe, and the AniMatrix controller has no such mode —
+        // the mirror image of the rear backend's greying above.
+        // A stored Synthwave selection converges to Static, the
+        // same convergence the rear backend applies to stored
+        // firmware modes: the combo moves, and the selection
+        // handler stores Static through the normal path.
+        void InitSlashSynthwaveGreying()
+        {
+            // See InitSlashRearModeGreying: without this the
+            // DrawItem greying handler never fires.
+            comboMatrixRunning.UseCustomTextPadding = false;
+            comboMatrixRunning.DrawMode = DrawMode.OwnerDrawFixed;
+            comboMatrixRunning.DrawItem += ComboMatrixRunning_DrawItemSlash;
+            if ((SlashMode)AppConfig.Get("matrix_running", 0) == SlashMode.Synthwave)
+                comboMatrixRunning.SelectedIndex = SlashComboIndex(SlashMode.Static);
+            slashLastMode = (int)SlashComboMode(comboMatrixRunning.SelectedIndex);
+        }
+
+        private void ComboMatrixRunning_DrawItemSlash(object? sender, DrawItemEventArgs e)
+        {
+            if (sender is not ComboBox combo || e.Index < 0) return;
+            var mode = SlashComboMode(e.Index);
+            bool unsupported = matrixControl.deviceSlash is SlashDeviceRear
+                ? !SlashDeviceRear.RunsOnRearBackend(mode)
+                : mode == SlashMode.Synthwave;
+            e.DrawBackground();
+            Color color = unsupported ? SystemColors.GrayText
+                : (e.State & DrawItemState.Selected) != 0 ? SystemColors.HighlightText
+                : combo.ForeColor;
+            TextRenderer.DrawText(e.Graphics, combo.GetItemText(combo.Items[e.Index]), combo.Font,
+                e.Bounds, color, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+            e.DrawFocusRectangle();
         }
 
 
@@ -1213,13 +1364,35 @@ namespace GHelper
             colorDlg.ColorChanged += c =>
             {
                 AppConfig.Set(colorField, c.ToArgb());
-                SetAura();
+                // Rear colour changes apply the rear light only, so they
+                // take effect even when the keyboard is in an animated mode
+                // that makes ApplyAura return early without touching the rear.
+                if (colorField == "rear_color") SetRearLight();
+                else SetAura();
             };
             colorDlg.ShowDialog(this);
         }
 
+        public void ToggleAuraKeys()
+        {
+            if (auraKeysForm == null || auraKeysForm.Text == "")
+            {
+                auraKeysForm = new AuraKeys();
+                AddOwnedForm(auraKeysForm);
+            }
+
+            if (auraKeysForm.Visible) auraKeysForm.Close();
+            else auraKeysForm.Show();
+        }
+
         private void ButtonKeyboardColor_Click(object? sender, EventArgs e)
         {
+            if (Aura.Mode == AuraMode.CUSTOM)
+            {
+                ToggleAuraKeys();
+                return;
+            }
+
             SetColorPicker("aura_color", Aura.Color1);
         }
 
@@ -1231,7 +1404,11 @@ namespace GHelper
         private void ComboRearLight_SelectedValueChanged(object? sender, EventArgs e)
         {
             AppConfig.Set("rear_mode", (int)comboRearLight.SelectedValue);
-            SetAura();
+            // No colour to pick while the light is off or in Synthwave
+            // (which uses its own fixed colour pair); the stored colour
+            // is kept, so turning it back on restores the last colour.
+            buttonRearColor.Enabled = (int)comboRearLight.SelectedValue != (int)AuraMode.Off && (int)comboRearLight.SelectedValue != (int)AuraMode.SYNTHWAVE;
+            SetRearLight();
         }
 
         public void InitRearLight()
@@ -1252,7 +1429,19 @@ namespace GHelper
             buttonRearColor.Click += ButtonRearColor_Click;
 
             buttonRearColor.SwatchColor = Aura.RearColor;
+            buttonRearColor.Enabled = Aura.RearMode != AuraMode.Off && Aura.RearMode != AuraMode.SYNTHWAVE;
             panelRearLight.Visible = true;
+
+            // Mutual exclusion (owner ruling, 2026-12-08): when the
+            // Slash GUI drives this machine's rear bar through the
+            // LampArray compat backend, the Rear Light controls are
+            // not live for the same bar — the Slash panel is the one
+            // live UI for the strip, so the Rear Light panel hides.
+            // Real AniMatrix machines never take this branch (their
+            // deviceSlash is a SlashDevice / SlashDeviceAura), and a
+            // machine without the backend keeps the panel as before.
+            if (matrixControl.deviceSlash is SlashDeviceRear)
+                panelRearLight.Visible = false;
         }
 
         public void InitAura()
@@ -1293,6 +1482,20 @@ namespace GHelper
             Task.Run(() =>
             {
                 Aura.ApplyAura();
+                VisualiseAura();
+            });
+        }
+
+        // Rear light only (used by the rear mode combo and rear colour
+        // picker). Unlike SetAura, this applies the rear light directly,
+        // so "Off" (and any rear change) takes effect even when the
+        // keyboard is in an animated / audio / Dynamic-Lighting mode,
+        // where ApplyAura returns early without touching the rear light.
+        public void SetRearLight()
+        {
+            Task.Run(() =>
+            {
+                Aura.ApplyRearLight();
                 VisualiseAura();
             });
         }
@@ -1353,7 +1556,26 @@ namespace GHelper
             }
 
             comboMatrix.SelectedIndex = Math.Max(0, Math.Min(AppConfig.Get("matrix_brightness", 0), comboMatrix.Items.Count - 1));
-            comboMatrixRunning.SelectedIndex = Math.Min(AppConfig.Get("matrix_running", 0), comboMatrixRunning.Items.Count - 1);
+            if (matrixControl.IsSlash)
+            {
+                int runningIndex = SlashComboIndex((SlashMode)AppConfig.Get("matrix_running", 0));
+                comboMatrixRunning.SelectedIndex = runningIndex >= 0 ? runningIndex : SlashComboIndex(SlashMode.Static);
+            }
+            else
+            {
+                comboMatrixRunning.SelectedIndex = Math.Min(AppConfig.Get("matrix_running", 0), comboMatrixRunning.Items.Count - 1);
+            }
+
+            // With the LampArray rear backend driving the bar, the
+            // firmware-commanded modes in the combo are greyed out
+            // and unselectable (owner ruling, 2026-12-08); on a
+            // real AniMatrix device Synthwave is greyed out
+            // instead — the fork extra runs only on the rear
+            // backend.
+            if (matrixControl.deviceSlash is SlashDeviceRear)
+                InitSlashRearModeGreying();
+            else if (matrixControl.IsSlash)
+                InitSlashSynthwaveGreying();
         }
 
 
@@ -1537,6 +1759,7 @@ namespace GHelper
         private void ButtonQuit_Click(object? sender, EventArgs e)
         {
             AsusLampArray.Release();
+            RearLampArray.Release();
             matrixControl.Dispose();
             Close();
             Program.trayIcon.Visible = false;
@@ -1785,6 +2008,8 @@ namespace GHelper
                     menuItem.Checked = ((int)menuItem.Tag == mode);
                 }
             }
+
+            VisualiseIcon();
         }
 
 
@@ -1984,7 +2209,8 @@ namespace GHelper
             {
                 labelTipGPU.Visible = false;
                 labelTipScreen.Visible = false;
-                Top = 5;
+                PerformLayout();
+                if (Top < 0) Top = 5;
             }
 
         }
@@ -1998,7 +2224,12 @@ namespace GHelper
             if (Program.trayIcon is null) return;
             if (themeChange) isDark = CheckSystemDarkModeStatus();
 
-            int GPUMode = AppConfig.Get("gpu_mode");
+            int GPUMode = !AppConfig.Is("icon_mode") ? AppConfig.Get("gpu_mode") : Modes.GetCurrentBase() switch
+            {
+                AsusACPI.PerformanceSilent => AsusACPI.GPUModeEco,
+                AsusACPI.PerformanceTurbo or AsusACPI.PerformanceFullSpeed => AsusACPI.GPUModeUltimate,
+                _ => AsusACPI.GPUModeStandard,
+            };
             bool bw = AppConfig.IsBWIcon();
 
             if (lastIcon == (GPUMode, isDark, bw)) return;
