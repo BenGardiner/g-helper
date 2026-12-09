@@ -1,7 +1,9 @@
 ﻿using GHelper.Helpers;
+using Microsoft.Win32;
 using Microsoft.Win32.TaskScheduler;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 
 public class Startup
@@ -10,7 +12,128 @@ public class Startup
     static string taskName = "GHelper";
     static string chargeTaskName = taskName + "Charge";
     static string strExeFilePath = Application.ExecutablePath.Trim();
-    static string userTaskName = taskName + "_" + WindowsIdentity.GetCurrent().User.Value;
+
+    // Whose startup task this instance manages. Normally the account this
+    // process runs under. But after a config hand-off (DataFolder.Override -
+    // see DataFolder), the process runs under the admin account while the
+    // session, the config and the user all belong to the CALLING account:
+    // an elevated instance that read or registered the startup task under
+    // its own identity would show and manage the admin's task instead - the
+    // Settings checkbox would appear to lose the user's setting, and
+    // ticking it would register a task for the admin's logon. So when a
+    // hand-off names a different account, every startup-task operation
+    // below targets the calling user, and Schedule() registers their task
+    // unelevated (interactive, LUA) - exactly what they would get by
+    // ticking the box in their own unelevated session. With no hand-off
+    // (or an unresolvable one) the identity is the process account and
+    // behaviour is unchanged from stock.
+    static string? targetSid;
+    static string? targetAccount;
+    static bool targetIsCaller;
+    static bool targetResolved;
+    static readonly object targetLock = new object();
+
+    static string TargetSid { get { ResolveTargetIdentity(); return targetSid!; } }
+    static string TargetAccount { get { ResolveTargetIdentity(); return targetAccount!; } }
+    static bool TargetIsCaller { get { ResolveTargetIdentity(); return targetIsCaller; } }
+
+    static string userTaskName => taskName + "_" + TargetSid;
+
+    static void ResolveTargetIdentity()
+    {
+        lock (targetLock)
+        {
+            if (targetResolved) return;
+            targetResolved = true;
+
+            using WindowsIdentity current = WindowsIdentity.GetCurrent();
+            targetSid = current.User.Value;
+            targetAccount = current.Name;
+            targetIsCaller = false;
+
+            if (DataFolder.Override is null) return;
+
+            string? callerSid = ResolveCallerSid();
+            if (callerSid is null)
+            {
+                Logger.WriteLine("Startup task: could not resolve the calling user from the handed-off config folder; using the current account");
+                return;
+            }
+            if (string.Equals(callerSid, targetSid, StringComparison.OrdinalIgnoreCase)) return;
+
+            string callerAccount = callerSid;
+            try { callerAccount = new SecurityIdentifier(callerSid).Translate(typeof(NTAccount)).Value; } catch { }
+            targetSid = callerSid;
+            targetAccount = callerAccount;
+            targetIsCaller = true;
+            Logger.WriteLine($"Startup task: using calling user {callerAccount} (config hand-off)");
+        }
+    }
+
+    // The calling user behind a config hand-off. Primary source: the
+    // handed-off data folder lives in the caller's profile
+    // (<profile>\AppData\Roaming\GHelper), and ProfileList maps profile
+    // paths to SIDs. Fallback: the owner of this interactive session.
+    static string? ResolveCallerSid()
+    {
+        try
+        {
+            string folder = DataFolder.Override!.TrimEnd('\\');
+            string? profile = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(folder)));
+            if (profile is not null)
+            {
+                using RegistryKey? profileList = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+                if (profileList is not null)
+                {
+                    foreach (string sub in profileList.GetSubKeyNames())
+                    {
+                        using RegistryKey? entry = profileList.OpenSubKey(sub);
+                        if (entry?.GetValue("ProfileImagePath") is string imagePath &&
+                            string.Equals(Environment.ExpandEnvironmentVariables(imagePath).TrimEnd('\\'), profile, StringComparison.OrdinalIgnoreCase))
+                            return sub;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.WriteLine("Startup task: profile lookup for the calling user failed: " + ex.Message);
+        }
+
+        try
+        {
+            string? user = QuerySessionString(WtsUserName);
+            string? domain = QuerySessionString(WtsDomainName);
+            if (!string.IsNullOrEmpty(user))
+            {
+                NTAccount account = string.IsNullOrEmpty(domain) ? new NTAccount(user) : new NTAccount(domain, user);
+                return ((SecurityIdentifier)account.Translate(typeof(SecurityIdentifier))).Value;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.WriteLine("Startup task: session lookup for the calling user failed: " + ex.Message);
+        }
+
+        return null;
+    }
+
+    const int WtsUserName = 5;
+    const int WtsDomainName = 7;
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSQuerySessionInformation(IntPtr hServer, int sessionId, int infoClass, out IntPtr buffer, out int bytesReturned);
+
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr memory);
+
+    static string? QuerySessionString(int infoClass)
+    {
+        if (!WTSQuerySessionInformation(IntPtr.Zero, Process.GetCurrentProcess().SessionId, infoClass, out IntPtr buffer, out _))
+            return null;
+        try { return Marshal.PtrToStringUni(buffer); }
+        finally { WTSFreeMemory(buffer); }
+    }
 
     static Microsoft.Win32.TaskScheduler.Task? GetUserTask(TaskService taskService)
     {
@@ -21,8 +144,8 @@ public class Startup
 
             var legacy = taskService.GetTask(taskName);
             var owner = legacy?.Definition.Principal.UserId ?? "";
-            if (owner == WindowsIdentity.GetCurrent().User.Value ||
-                string.Equals(owner.Split('\\').Last(), Environment.UserName, StringComparison.OrdinalIgnoreCase))
+            if (owner == TargetSid ||
+                string.Equals(owner.Split('\\').Last(), TargetAccount.Split('\\').Last(), StringComparison.OrdinalIgnoreCase))
                 return legacy;
         }
         catch (Exception e)
@@ -181,13 +304,21 @@ public class Startup
         {
 
             td.RegistrationInfo.Description = "G-Helper Auto Start";
-            td.Triggers.Add(new LogonTrigger { UserId = WindowsIdentity.GetCurrent().Name, Delay = TimeSpan.FromSeconds(1) });
+            td.Triggers.Add(new LogonTrigger { UserId = TargetAccount, Delay = TimeSpan.FromSeconds(1) });
             // ConsoleConnect = fast user switch back; no SessionUnlock, it fires on every unlock
-            td.Triggers.Add(new SessionStateChangeTrigger { StateChange = TaskSessionStateChangeType.ConsoleConnect, UserId = WindowsIdentity.GetCurrent().Name, Delay = TimeSpan.FromSeconds(1) });
+            td.Triggers.Add(new SessionStateChangeTrigger { StateChange = TaskSessionStateChangeType.ConsoleConnect, UserId = TargetAccount, Delay = TimeSpan.FromSeconds(1) });
             td.Actions.Add(strExeFilePath);
 
             td.Principal.LogonType = TaskLogonType.InteractiveToken;
-            if (ProcessHelper.IsUserAdministrator())
+            if (TargetIsCaller)
+            {
+                // Registering the calling user's task from their elevated
+                // instance: name them as the principal and keep the task
+                // unelevated, exactly as their own tick of the box would.
+                td.Principal.UserId = TargetSid;
+                td.Principal.RunLevel = TaskRunLevel.LUA;
+            }
+            else if (ProcessHelper.IsUserAdministrator())
                 td.Principal.RunLevel = TaskRunLevel.Highest;
 
             td.Settings.StopIfGoingOnBatteries = false;
