@@ -1,4 +1,5 @@
 ﻿using GHelper.Helpers;
+using GHelper.USB;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -53,17 +54,26 @@ namespace GHelper.AnimeMatrix
         public AniMatrixControl(SettingsForm settingsForm)
         {
             settings = settingsForm;
-            if (!AppConfig.IsSlash() && !AppConfig.IsAnimeMatrix()) return;
-            
+            if (!AppConfig.IsSlash() && !AppConfig.IsAnimeMatrix() && !RearLampArray.Available) return;
+
             try
             {
                 if (AppConfig.IsSlash())
                 {
                     deviceSlash = SlashDevice.Detect();
                 }
-                else
+                else if (AppConfig.IsAnimeMatrix())
                 {
                     deviceMatrix = new AnimeMatrixDevice();
+                }
+                else
+                {
+                    // No AniMatrix hardware, but a LampArray rear
+                    // light bar is present (ROG Flow Z13): the
+                    // Slash GUI drives it through the compat
+                    // backend instead. Presence is probed from
+                    // the device itself, not the model string.
+                    deviceSlash = new SlashDeviceRear();
                 }
 
                 matrixTimer = new System.Timers.Timer(100);
@@ -113,13 +123,54 @@ namespace GHelper.AnimeMatrix
                 if (brightness == 0)
                 {
                     deviceSlash.SetEnabled(false);
+
+                    // Brightness Off releases the bar — the rear
+                    // wipe included: it runs on its own timer and
+                    // would otherwise keep painting over the
+                    // release.
+                    if (deviceSlash is SlashDeviceRear) Aura.StopRearSynthwave();
                 }
                 else
                 {
                     deviceSlash.SetEnabled(true);
 
+                    // The LampArray bar is shared with the rear
+                    // Aura modes: driving it from the Slash GUI
+                    // takes it over from the rear Synthwave
+                    // animator (which stops and releases it) —
+                    // unless the selected mode IS the wipe (the
+                    // Synthwave fork extra below), which starts
+                    // or keeps it instead.
+                    if (deviceSlash is SlashDeviceRear && (SlashMode)running != SlashMode.Synthwave) Aura.StopRearSynthwave();
+
                     switch ((SlashMode)running)
                     {
+                        case SlashMode.Synthwave:
+                            if (deviceSlash is SlashDeviceRear)
+                            {
+                                // Fork extra: the rear Synthwave
+                                // wipe as a Slash running mode. The
+                                // wipe engine and its driver are
+                                // Aura's, unchanged; the Slash
+                                // brightness level scales its
+                                // output the way it scales the
+                                // other software-rendered modes
+                                // (brightness * 85.333 of 255), and
+                                // brightness Off above stops it and
+                                // releases the bar.
+                                Logger.WriteLine("Slash: Synthwave");
+                                Aura.StartRearSynthwave(brightness / 3.0);
+                                break;
+                            }
+                            // A real AniMatrix controller has no
+                            // such mode and it has no mode code to
+                            // send: the combo greys it out there
+                            // and converges a stored selection to
+                            // Static (see Settings); if one still
+                            // lands here, show Static rather than
+                            // sending anything.
+                            Logger.WriteLine("Slash: Synthwave is a rear-backend fork extra, not available on AniMatrix hardware; showing Static");
+                            goto case SlashMode.Static;
                         case SlashMode.Static:
                             var custom = AppConfig.GetString("slash_custom");
                             if (custom is not null && custom.Length > 0)

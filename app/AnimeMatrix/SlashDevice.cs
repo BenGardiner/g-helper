@@ -31,7 +31,17 @@ namespace GHelper.AnimeMatrix
         BatteryLevel,
         Audio,
         Dark,
-        AudioSpectrum
+        AudioSpectrum,
+        // Fork extra — not an AniMatrix mode. The rear light
+        // bar's Synthwave wipe (Aura.StartRearSynthwave),
+        // offered by the Slash GUI only when the LampArray
+        // rear backend (SlashDeviceRear) is the active Slash
+        // device; on real AniMatrix hardware it is greyed out
+        // in the running-mode combo and a stored selection
+        // converges to Static. Appended last so every stored
+        // matrix_running value keeps its meaning; it has no
+        // entry in modeCodes and is never sent to a controller.
+        Synthwave
     }
 
     public class SlashPacket : Packet
@@ -84,7 +94,12 @@ namespace GHelper.AnimeMatrix
 
             { SlashMode.BatteryLevel, Properties.Strings.SlashBatteryLevel},
             { SlashMode.Audio, Properties.Strings.MatrixAudio},
-            { SlashMode.Dark, "Dark"}
+            { SlashMode.Dark, "Dark"},
+
+            // Fork extra, rear backend only (see the enum). The
+            // combo is filled from this list in order; the entry
+            // sits at the end, matching the enum append.
+            { SlashMode.Synthwave, "Synthwave"}
 
         };
 
@@ -121,7 +136,7 @@ namespace GHelper.AnimeMatrix
             return modeCodes.TryGetValue(mode, out var code) ? code : (byte)0x00;
         }
 
-        protected int Length { get; private set; }
+        protected int Length { get; set; }
 
         public SlashDevice(ushort productId = 0x193B) : base(0x0B05, productId, 128)
         {
@@ -164,14 +179,14 @@ namespace GHelper.AnimeMatrix
             }
         }
 
-        public void WakeUp()
+        public virtual void WakeUp()
         {
             Set(CreatePacket(Encoding.ASCII.GetBytes("ASUS Tech.Inc.")), "SlashWakeUp");
             Set(CreatePacket([0xC2]), "SlashWakeUp");
             Set(CreatePacket([0xD1, 0x01, 0x00, 0x01 ]), "SlashWakeUp");
         }
 
-        public void Init()
+        public virtual void Init()
         {
             lock (AsusHid.hidLock)
             {
@@ -180,17 +195,17 @@ namespace GHelper.AnimeMatrix
             }
         }
 
-        public void SetEnabled(bool status = true)
+        public virtual void SetEnabled(bool status = true)
         {
             Set(CreatePacket([0xD8, 0x02, 0x00, 0x01, status ? (byte)0x00 : (byte)0x80]), $"SlashEnable {status}");
         }
 
-        public void Save()
+        public virtual void Save()
         {
             Set(CreatePacket([0xD4, 0x00, 0x00, 0x01, 0xAB]), "SlashSave");
         }
 
-        public void SetMode(SlashMode mode)
+        public virtual void SetMode(SlashMode mode)
         {
             byte modeByte;
 
@@ -265,7 +280,7 @@ namespace GHelper.AnimeMatrix
         }
 
 
-        public void SetCustom(byte[] data, string? log = "Static Data")
+        public virtual void SetCustom(byte[] data, string? log = "Static Data")
         {
             lock (AsusHid.hidLock)
             {
@@ -276,36 +291,36 @@ namespace GHelper.AnimeMatrix
             }
         }
 
-        public void ContinueCustom(byte[] data, string? log)
+        public virtual void ContinueCustom(byte[] data, string? log)
         {
             byte[] payload = new byte[] { 0xD3, 0x00, 0x00, (byte)Length };
             Set(CreatePacket(payload.Concat(data.Take(Length)).ToArray()), log);
         }
 
-        public void SetOptions(bool status, int brightness = 0, int interval = 0)
+        public virtual void SetOptions(bool status, int brightness = 0, int interval = 0)
         {
             byte brightnessByte = (byte)(brightness * 85.333);
 
             Set(CreatePacket([0xD3, 0x03, 0x01, 0x08, 0xAB, 0xFF, 0x01, status ? (byte)0x01 : (byte)0x00, 0x06, brightnessByte, 0xFF, (byte)interval]), "SlashOptions");
         }
 
-        public void SetPowerSaving(bool status, int percentage = 20)
+        public virtual void SetPowerSaving(bool status, int percentage = 20)
         {
             byte pct = percentage >= 100 ? (byte)0xFF : (byte)percentage;
             Set(CreatePacket([0xD5, 0x00, 0x00, 0x03, status ? (byte)0x00 : (byte)0x80, pct]), $"SlashPowerSaving {status} {percentage}");
         }
 
-        public void SetLightingOnBattery(bool status)
+        public virtual void SetLightingOnBattery(bool status)
         {
             Set(CreatePacket([0xD8, 0x01, 0x00, 0x01, status ? (byte)0x00 : (byte)0x80]), $"SlashLightingOnBattery {status}");
         }
 
-        public void SetLightingOnLidClose(bool status)
+        public virtual void SetLightingOnLidClose(bool status)
         {
             Set(CreatePacket([0xD8, 0x00, 0x00, 0x02, 0xA5, status ? (byte)0x00 : (byte)0x80]), $"SlashLightingOnLidClose {status}");
         }
 
-        public byte[]? GetRecord(byte region)
+        public virtual byte[]? GetRecord(byte region)
         {
             lock (AsusHid.hidLock)
             {
@@ -317,18 +332,18 @@ namespace GHelper.AnimeMatrix
             }
         }
 
-        public bool GetFlag(byte region)
+        public virtual bool GetFlag(byte region)
         {
             var record = GetRecord(region);
             return record is not null && record[8] == 0x01;
         }
 
-        public void SetFlag(byte region, bool status)
+        public virtual void SetFlag(byte region, bool status)
         {
             SetRecordByte(region, 8, status ? (byte)0x01 : (byte)0x00);
         }
 
-        public void SetRecordByte(byte region, int index, byte value)
+        public virtual void SetRecordByte(byte region, int index, byte value)
         {
             lock (AsusHid.hidLock)
             {
@@ -342,7 +357,7 @@ namespace GHelper.AnimeMatrix
             }
         }
 
-        public void SetBatteryAnimation(bool status)
+        public virtual void SetBatteryAnimation(bool status)
         {
             lock (AsusHid.hidLock)
             {
@@ -351,7 +366,7 @@ namespace GHelper.AnimeMatrix
             }
         }
 
-        public void Set(Packet packet, string? log = null)
+        public virtual void Set(Packet packet, string? log = null)
         {
             lock (AsusHid.hidLock) _usbProvider?.Set(packet.Data);
             if (log is not null) Logger.WriteLine($"{log}:" + BitConverter.ToString(packet.Data).Substring(0, 48));

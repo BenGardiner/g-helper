@@ -1,0 +1,249 @@
+using GHelper.USB;
+using System.Drawing;
+
+namespace GHelper.AnimeMatrix
+{
+    // Host-rendered interpretations of AniMatrix Slash animations
+    // for the LampArray rear backend (SlashDeviceRear).
+    //
+    // On real AniMatrix hardware Bounce, Loading, Flow, Spectrum,
+    // Hazard and Ramp are animations computed by the controller's
+    // firmware from a mode-code byte; the app carries no frame data
+    // for them, so on the Z13's rear bar they used to be greyed out
+    // (PR #36) with a static frame substituted behind the greying.
+    // The LampArray face, though, takes per-lamp frames — so these
+    // six can be rendered on the host instead. Each pattern below
+    // is an original interpretation of the named effect, designed
+    // for an 11-lamp diagonal strip from the name and the ROG
+    // Slash's visual identity. They are NOT the AniMatrix firmware
+    // effects, and nothing here is ever sent to an AniMatrix
+    // controller: this player exists only inside the rear backend.
+    //
+    // The remaining firmware modes stay unimplemented, honestly:
+    // Slash, BitStream, Transmission, Flux, Phantom and
+    // Interfacing have no visual identity separable on this strip
+    // from the six above (or none the name supports at all), FX1-3
+    // are unnamed slots, and GameOver / Start / Buzzer are event
+    // one-shots, not looping running modes. They remain greyed in
+    // the combo on this backend (the support predicate lives in
+    // SlashDeviceRear.RunsOnRearBackend).
+    //
+    // Player mechanics mirror the rear Synthwave driver in
+    // Aura.cs: a 50 ms System.Timers.Timer, a lock, frames built
+    // per tick and handed to RearLampArray.SetLamps — so the
+    // LampArray driver's recovery hardening (PR #35), per-lamp
+    // change batching and skip-unchanged writes all apply, and a
+    // frame identical to the last costs zero writes. Patterns are
+    // computed in travel coordinates — u = 0 is the lamp a sweep
+    // visits first, the bottom of the slash as seen from behind
+    // (RearLampArray.UpOrder) — and placed into frame order
+    // through that array.
+    //
+    // Colour: the motion patterns are intensity patterns rendered
+    // through the tint the other software modes use (the user's
+    // configured rear colour, white when unset — the arithmetic
+    // of RearLampArray.BuildTintedFrame). Spectrum is inherently
+    // chromatic and renders in full colour. Every pattern carries
+    // a non-zero floor, so no animation frame is ever all-black;
+    // Dark and brightness Off remain the only dark states.
+    //
+    // Brightness: the Slash brightness level (Dim / Medium /
+    // Bright) scales every frame on the way out as level / 3 —
+    // the one scale every host-rendered mode on this backend now
+    // renders at (see SlashDeviceRear).
+    //
+    // Pace: the Slash form's interval setting, a device-side
+    // parameter on AniMatrix hardware, is honoured here as a pace
+    // control: interval 0 keeps the designed pace, interval s in
+    // [1, 5] scales the phase advance by 2 / s — a larger interval
+    // is a slower animation, the firmware parameter's direction.
+    public static class SlashRearAnimations
+    {
+        const int TickMs = 50;
+
+        static readonly HashSet<SlashMode> animations = new()
+        {
+            SlashMode.Bounce, SlashMode.Loading, SlashMode.Flow,
+            SlashMode.Spectrum, SlashMode.Hazard, SlashMode.Ramp,
+        };
+
+        public static bool IsAnimation(SlashMode mode) => animations.Contains(mode);
+
+        static System.Timers.Timer? timer;
+        static readonly object playerLock = new();
+        static bool running;
+        static SlashMode mode;
+        static double phase;      // seconds, pace-scaled
+        static double paceScale = 1.0;
+        static double levelScale = 1.0;
+
+        // Start (or restart) the player for a host-rendered
+        // animation at a Slash brightness level (0..3) and
+        // interval (0..5 s). Called by SlashDeviceRear.Save when
+        // the committed mode is one of the six; a restart resets
+        // the phase, which is what an interval-slider commit (a
+        // re-apply through SetSlash) therefore does.
+        public static void Start(SlashMode animation, int brightness, int interval)
+        {
+            if (!IsAnimation(animation)) return;
+            if (!RearLampArray.Available)
+            {
+                Logger.WriteLine($"SlashRearAnim: {animation} not started — the LampArray strip is unavailable");
+                return;
+            }
+            lock (playerLock)
+            {
+                mode = animation;
+                phase = 0;
+                paceScale = interval <= 0 ? 1.0 : 2.0 / interval;
+                levelScale = Math.Clamp(brightness, 0, 3) / 3.0;
+                running = true;
+            }
+            Logger.WriteLine($"SlashRearAnim: {animation} (host-rendered interpretation)");
+            if (timer is null)
+            {
+                timer = new System.Timers.Timer(TickMs);
+                timer.Elapsed += (_, _) => Tick();
+            }
+            timer.Interval = TickMs;
+            timer.Start();
+        }
+
+        public static void Stop()
+        {
+            lock (playerLock) running = false;
+            timer?.Stop();
+        }
+
+        public static bool Running
+        {
+            get { lock (playerLock) return running; }
+        }
+
+        // One 50 ms player tick: advance the phase and emit the
+        // frame. The timer calls this; the simulation harness
+        // calls it directly.
+        public static void Tick()
+        {
+            Color[] frame;
+            lock (playerLock)
+            {
+                if (!running) return;
+                phase += TickMs / 1000.0 * paceScale;
+                if (!RearLampArray.Available) return;
+                frame = Frame(mode, phase, RearLampArray.LampCount, RearLampArray.UpOrder, Aura.RearColor, levelScale);
+            }
+
+            // Never emit an all-black frame: every pattern has a
+            // non-zero floor, so an all-zero frame can only be a
+            // zero brightness scale leaking through (brightness
+            // Off stops the player instead of starting it, so this
+            // is a guard, not a path).
+            bool anyLit = false;
+            foreach (var c in frame)
+                if (c.R != 0 || c.G != 0 || c.B != 0) { anyLit = true; break; }
+            if (!anyLit) return;
+
+            RearLampArray.SetLamps(frame);
+        }
+
+        // The frame for an animation at a phase, in frame (strip)
+        // order, ready for RearLampArray.SetLamps: the pattern is
+        // evaluated in travel coordinates and placed through
+        // upOrder (frame position of the u-th visited lamp), then
+        // scaled by the brightness scale. Pure — the harness
+        // asserts the patterns through this method.
+        public static Color[] Frame(SlashMode animation, double phaseSeconds, int count, int[] upOrder, Color tint, double scale)
+        {
+            var frame = new Color[count];
+            for (int u = 0; u < count; u++)
+            {
+                Color c = animation == SlashMode.Spectrum
+                    ? SpectrumColor(u, count, phaseSeconds)
+                    : ScaleColor(tint, Intensity(animation, u, count, phaseSeconds));
+                frame[upOrder[u]] = ScaleColor(c, scale);
+            }
+            return frame;
+        }
+
+        // Per-lamp intensity of the tinted patterns, in travel
+        // coordinates: u in [0, count), phase in seconds. Every
+        // pattern's floor is non-zero by design.
+        static double Intensity(SlashMode animation, int u, int count, double p)
+        {
+            switch (animation)
+            {
+                case SlashMode.Bounce:
+                {
+                    // A soft segment ~3.6 lamps wide travelling the
+                    // strip, reversing at the ends (cycle 4.4 s).
+                    double s = Cycle(p, 4.4);
+                    double tri = s < 0.5 ? s * 2 : 2 - s * 2;
+                    double centre = tri * (count - 1);
+                    double d = Math.Clamp(1 - Math.Abs(u - centre) / 1.8, 0, 1);
+                    return 0.07 + 0.93 * Math.Pow(d, 1.5);
+                }
+                case SlashMode.Loading:
+                {
+                    // Progressive fill (5.6 s) with a pulsing head,
+                    // then a full hold (1.4 s); cycle 7.0 s.
+                    double t = p % 7.0;
+                    if (t >= 5.6) return 1.0;
+                    double head = t / 5.6 * count;
+                    if (u < Math.Floor(head)) return 1.0;
+                    if (u == Math.Floor(head)) return 0.55 + 0.45 * Math.Sin(p * 6);
+                    return 0.06;
+                }
+                case SlashMode.Flow:
+                {
+                    // One sine wave on the strip, travelling toward
+                    // the top (period 5 s).
+                    return 0.58 + 0.42 * Math.Sin(2 * Math.PI * (u / (double)count - p / 5.0));
+                }
+                case SlashMode.Hazard:
+                {
+                    // Alternating halves, swapping every 0.55 s.
+                    bool bottom = u < count / 2.0;
+                    bool first = Math.Floor(p / 0.55) % 2 == 0;
+                    return bottom == first ? 1.0 : 0.08;
+                }
+                case SlashMode.Ramp:
+                {
+                    // Whole-strip brightness ramp (period 5 s).
+                    double s = Cycle(p, 5.0);
+                    double tri = s < 0.5 ? s * 2 : 2 - s * 2;
+                    return 0.15 + 0.85 * tri;
+                }
+                default:
+                    return 0;
+            }
+        }
+
+        // Spectrum: one full rainbow across the strip, rotating
+        // once per 6 s (hue in degrees, HSV with S = V = 1).
+        static Color SpectrumColor(int u, int count, double p)
+        {
+            double hue = (u * 360.0 / count + p * 60) % 360;
+            return HsvToRgb(hue, 1, 1);
+        }
+
+        static Color HsvToRgb(double h, double s, double v)
+        {
+            double c = v * s;
+            double x = c * (1 - Math.Abs(h / 60 % 2 - 1));
+            double r, g, b;
+            if (h < 60) { r = c; g = x; b = 0; }
+            else if (h < 120) { r = x; g = c; b = 0; }
+            else if (h < 180) { r = 0; g = c; b = x; }
+            else if (h < 240) { r = 0; g = x; b = c; }
+            else if (h < 300) { r = x; g = 0; b = c; }
+            else { r = c; g = 0; b = x; }
+            return Color.FromArgb((int)(r * 255), (int)(g * 255), (int)(b * 255));
+        }
+
+        static double Cycle(double p, double period) => p % period / period;
+
+        static Color ScaleColor(Color c, double scale) =>
+            Color.FromArgb((int)(c.R * scale), (int)(c.G * scale), (int)(c.B * scale));
+    }
+}
