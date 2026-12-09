@@ -1028,7 +1028,13 @@ namespace GHelper.USB
         // software-rendered Slash modes render at
         // (brightness * 85.333 of 255). The wipe's own colours,
         // timing and direction are never touched by this: the
-        // frame is dimmed as a whole on the way out.
+        // frame is dimmed as a whole on the way out, on both
+        // channels the LampArray face offers — the frame's
+        // colours are scaled, and the same level goes into the
+        // multi-update's per-lamp intensity byte (SetLamps'
+        // lampIntensity), the channel that sat at full (0xFF)
+        // until this change, so a firmware that takes a lamp's
+        // brightness from its intensity level now dims too.
         static double rearSynthwaveIntensity = 1.0;
 
         public static void StartRearSynthwave(double intensity = 1.0)
@@ -1158,7 +1164,16 @@ namespace GHelper.USB
 
             if (RearLampArray.Available)
             {
-                if (RearLampArray.SetLamps(frame)) return;
+                // The session intensity goes out on both of the
+                // LampArray face's channels: the frame colours
+                // above are already scaled by it, and it is also
+                // written as the per-lamp intensity level (Dim
+                // 85, Medium 170, Bright 255 — the device scale
+                // the other Slash modes render at). At full
+                // intensity the byte is 0xFF, exactly what
+                // SetLamps has always sent, so the Aura path's
+                // packets are unchanged.
+                if (RearLampArray.SetLamps(frame, (byte)Math.Round(intensity * 255))) return;
                 // The LampArray write failed mid-flight; use the Aura
                 // whole-strip write for this frame (and, the driver
                 // having marked itself broken, for the rest of the
