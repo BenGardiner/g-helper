@@ -140,6 +140,15 @@ namespace GHelper.AnimeMatrix
             }
         }
 
+        // Whether a Slash-GUI session currently owns the bar.
+        // Aura.ApplyRearLight consults it: while a session is
+        // live the Slash panel is the bar's one live UI (the
+        // Rear Light panel is hidden on this backend), so an
+        // ambient Aura re-apply must not take the bar back —
+        // only an explicit rear-light action may, and on this
+        // backend there is none while the session is live.
+        public static bool SessionLive => current is not null && current.sessionLive;
+
         // Called by Aura.ApplyRearLight: a rear light mode is
         // being applied, so an active Slash session hands the
         // bar over. The control's battery/audio writers keep
