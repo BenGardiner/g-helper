@@ -1165,13 +1165,16 @@ namespace GHelper
                 // greyed out in the combo (owner-drawn, see the
                 // Init*Greying methods) and cannot be selected:
                 // revert to the last supported mode and apply
-                // nothing. On the LampArray rear backend those
-                // are the firmware-commanded modes; on a real
-                // AniMatrix device it is Synthwave alone — a fork
-                // extra for the rear backend, which the
-                // AniMatrix controller cannot run.
+                // nothing. On the LampArray rear backend support
+                // is the backend's own predicate
+                // (SlashDeviceRear.RunsOnRearBackend: the
+                // software-rendered modes plus the host-rendered
+                // animation interpretations); on a real AniMatrix
+                // device it is Synthwave alone — a fork extra for
+                // the rear backend, which the AniMatrix controller
+                // cannot run.
                 bool unsupported = matrixControl.deviceSlash is SlashDeviceRear
-                    ? slashRearUnsupported.Contains(mode)
+                    ? !SlashDeviceRear.RunsOnRearBackend(mode)
                     : mode == SlashMode.Synthwave;
                 if (unsupported)
                 {
@@ -1203,24 +1206,15 @@ namespace GHelper
         static SlashMode SlashComboMode(int index) =>
             index >= 0 && index < slashComboModes.Length ? slashComboModes[index] : SlashMode.Static;
 
-        // Slash modes the LampArray rear backend cannot run: they
-        // are animations computed by the AniMatrix controller's
-        // firmware from a mode-code byte — the app carries no frame
-        // data for them and the rear face has no animation engine
-        // (see SlashDeviceRear). The software-rendered modes —
-        // Static, BatteryLevel, Audio, Dark (and AudioSpectrum,
-        // which the shared combo does not offer) — stay selectable,
-        // and so does Synthwave, the fork extra the rear backend
-        // runs through the wipe driver.
-        static readonly HashSet<SlashMode> slashRearUnsupported = new()
-        {
-            SlashMode.Bounce, SlashMode.Slash, SlashMode.Loading,
-            SlashMode.BitStream, SlashMode.Transmission, SlashMode.Flow,
-            SlashMode.Flux, SlashMode.Phantom, SlashMode.Spectrum,
-            SlashMode.Hazard, SlashMode.Interfacing, SlashMode.Ramp,
-            SlashMode.GameOver, SlashMode.Start, SlashMode.Buzzer,
-            SlashMode.FX1, SlashMode.FX2, SlashMode.FX3,
-        };
+        // Slash modes the LampArray rear backend cannot run are
+        // the AniMatrix firmware animations it does not render:
+        // support is defined by the backend itself
+        // (SlashDeviceRear.RunsOnRearBackend — the software-
+        // rendered modes, the Synthwave fork extra it runs
+        // through the wipe driver, and the host-rendered
+        // animation interpretations of SlashRearAnimations), so
+        // the greying below and the selection revert above both
+        // consult that one predicate.
 
         // The last Slash mode the active device can run (a
         // SlashMode value), on whichever Slash device is active:
@@ -1247,7 +1241,7 @@ namespace GHelper
             comboMatrixRunning.UseCustomTextPadding = false;
             comboMatrixRunning.DrawMode = DrawMode.OwnerDrawFixed;
             comboMatrixRunning.DrawItem += ComboMatrixRunning_DrawItemSlash;
-            if (slashRearUnsupported.Contains((SlashMode)AppConfig.Get("matrix_running", 0)))
+            if (!SlashDeviceRear.RunsOnRearBackend((SlashMode)AppConfig.Get("matrix_running", 0)))
                 comboMatrixRunning.SelectedIndex = SlashComboIndex(SlashMode.Static);
             slashLastMode = (int)SlashComboMode(comboMatrixRunning.SelectedIndex);
         }
@@ -1278,7 +1272,7 @@ namespace GHelper
             if (sender is not ComboBox combo || e.Index < 0) return;
             var mode = SlashComboMode(e.Index);
             bool unsupported = matrixControl.deviceSlash is SlashDeviceRear
-                ? slashRearUnsupported.Contains(mode)
+                ? !SlashDeviceRear.RunsOnRearBackend(mode)
                 : mode == SlashMode.Synthwave;
             e.DrawBackground();
             Color color = unsupported ? SystemColors.GrayText

@@ -40,18 +40,46 @@ namespace GHelper.AnimeMatrix
     //   backend's mode path — SetMode / SetOptions / Save never
     //   see it. On real AniMatrix hardware the Settings combo
     //   greys it out; this backend is the only one that runs it.
-    // - The remaining modes (Bounce, Slash, Loading, BitStream,
-    //   Transmission, Flow, Flux, Phantom, Spectrum, Hazard,
-    //   Interfacing, Ramp, GameOver, Start, Buzzer, FX1-FX3 and
-    //   modeless Static) are animations computed by the AniMatrix
-    //   controller's firmware from a mode-code byte; the app
-    //   carries no frame data for them and the LampArray face
-    //   has no animation engine, so they cannot be reproduced.
-    //   They are NOT silently dead: selecting one renders a
-    //   static frame at the chosen brightness and logs the
-    //   substitution. The mode list itself is shared with the
-    //   real devices (its indices are the stored config), so it
-    //   cannot be filtered per backend.
+    // - Six of the firmware animations — Bounce, Loading, Flow,
+    //   Spectrum, Hazard, Ramp — are rendered on the host by
+    //   SlashRearAnimations: original interpretations of the
+    //   named effects for this strip, played as per-lamp frames
+    //   over the LampArray face. They are not the AniMatrix
+    //   firmware effects (the app carries no frame data for
+    //   those); they are what the names honestly support on an
+    //   11-lamp diagonal.
+    // - The remaining modes (Slash, BitStream, Transmission,
+    //   Flux, Phantom, Interfacing, GameOver, Start, Buzzer,
+    //   FX1-FX3) are animations computed by the AniMatrix
+    //   controller's firmware from a mode-code byte, with no
+    //   host-renderable identity on this strip (see
+    //   SlashRearAnimations for the per-mode reasoning). They
+    //   are NOT silently dead: selecting one renders a static
+    //   frame at the chosen brightness and logs the substitution,
+    //   and the Settings combo greys them out on this backend.
+    //   The mode list itself is shared with the real devices
+    //   (its indices are the stored config), so it cannot be
+    //   filtered per backend.
+    //
+    // Which modes this backend runs is defined once, in
+    // RunsOnRearBackend below; the Settings combo's greying and
+    // selection revert consult it, so support is a property of
+    // the backend, not of the combo.
+    //
+    // Brightness on this backend is one scale — the Slash level
+    // (Dim / Medium / Bright) as level / 3 — applied to every
+    // host-rendered frame on its way out: the animation player
+    // scales its frames, RenderFrame scales the frames that
+    // arrive unscaled (Static custom frames and the static
+    // substitution), and the frames that arrive pre-scaled by
+    // the base class's own generators (the battery percentage
+    // pattern and the audio pattern, which bake the same
+    // level / 3 factor into their data — generators shared with
+    // the real AniMatrix devices, left untouched) are passed
+    // through. There is no device-side brightness on the
+    // LampArray face to fall back on; before this was unified,
+    // a Static custom frame ignored the brightness combo
+    // entirely.
     // - The Slash settings form's toggles are AniMatrix
     //   controller NVRAM flags (boot / sleep / battery
     //   animations, dim-on-low-battery, lid and battery
@@ -77,7 +105,22 @@ namespace GHelper.AnimeMatrix
         SlashMode? pendingMode;
         bool optionsStatus;
         int optionsBrightness;
+        int optionsInterval;
         bool undeliveredLogged;
+
+        // The modes this backend can run — the single definition
+        // of backend support the Settings combo's greying keys
+        // off: the software-rendered modes (Static, BatteryLevel,
+        // Audio, AudioSpectrum, Dark), the Synthwave fork extra
+        // (dispatched to the wipe driver by AniMatrixControl, so
+        // it never reaches this class's mode path), and the
+        // host-rendered animation interpretations
+        // (SlashRearAnimations). Everything else is an AniMatrix
+        // firmware animation this backend cannot reproduce.
+        public static bool RunsOnRearBackend(SlashMode mode) =>
+            mode is SlashMode.Static or SlashMode.BatteryLevel or SlashMode.Audio
+                or SlashMode.AudioSpectrum or SlashMode.Dark or SlashMode.Synthwave
+                || SlashRearAnimations.IsAnimation(mode);
 
         public SlashDeviceRear() : base(0x193B)
         {
@@ -119,6 +162,14 @@ namespace GHelper.AnimeMatrix
 
         public override void SetEnabled(bool status = true)
         {
+            // Any SetSlash apply supersedes a running animation:
+            // the mode being applied restarts the player in Save
+            // if it is one of the six, and every other apply —
+            // another mode, the Synthwave pick (which SetSlash
+            // dispatches to the wipe driver without touching this
+            // backend's mode path), brightness Off — must not
+            // leave the player painting over it.
+            SlashRearAnimations.Stop();
             if (status)
             {
                 // Refresh the tint from config at session start,
@@ -158,6 +209,7 @@ namespace GHelper.AnimeMatrix
         {
             var c = current;
             if (c is null || !c.sessionLive) return;
+            SlashRearAnimations.Stop();
             c.sessionLive = false;
             current = null;
             RearLampArray.Release();
@@ -177,9 +229,13 @@ namespace GHelper.AnimeMatrix
         {
             optionsStatus = status;
             optionsBrightness = brightness;
-            // The interval is a device-side animation parameter;
-            // the software-rendered modes pace themselves in
-            // AniMatrixControl, so there is nothing to apply.
+            optionsInterval = interval;
+            // The interval is a device-side animation parameter
+            // on AniMatrix hardware; the host-rendered animations
+            // honour it as their pace control (SlashRearAnimations).
+            // The other software-rendered modes pace themselves
+            // in AniMatrixControl, so for them there is nothing
+            // to apply.
         }
 
         public override void Save()
@@ -189,23 +245,42 @@ namespace GHelper.AnimeMatrix
             pendingMode = null;
             if (!optionsStatus) return;
 
+            if (SlashRearAnimations.IsAnimation(mode))
+            {
+                // Host-rendered interpretation: the player owns
+                // the strip until another apply supersedes it.
+                SlashRearAnimations.Start(mode, optionsBrightness, optionsInterval);
+                return;
+            }
+            SlashRearAnimations.Stop();
+
             if (mode != SlashMode.Static)
                 Logger.WriteLine($"SlashRear: {mode} is an AniMatrix firmware animation, not available on the LampArray backend; showing Static");
 
-            // A one-sample frame renders as a uniform strip at
-            // the SetOptions brightness (the device scale is
-            // brightness * 85.333, as in the base class).
-            RenderFrame(new byte[] { (byte)(optionsBrightness * 85.333) });
+            // A one-sample frame renders as a uniform strip,
+            // scaled by the Slash brightness level in RenderFrame
+            // like every host-rendered frame on this backend.
+            RenderFrame(new byte[] { 255 }, applyLevelScale: true);
         }
 
         public override void SetCustom(byte[] data, string? log = "Static Data")
         {
-            RenderFrame(data);
+            SlashRearAnimations.Stop();
+            // The battery percentage pattern arrives through
+            // here with a null log, pre-scaled by the base
+            // generator (it bakes the brightness level into the
+            // pattern); a logged frame is a raw custom frame
+            // (the Static pick, SetEmpty) that nothing has
+            // scaled yet.
+            RenderFrame(data, applyLevelScale: log is not null);
         }
 
         public override void ContinueCustom(byte[] data, string? log)
         {
-            RenderFrame(data);
+            SlashRearAnimations.Stop();
+            // The audio pattern arrives pre-scaled by its
+            // generator; nothing to apply.
+            RenderFrame(data, applyLevelScale: false);
         }
 
         public override void SetFlag(byte region, bool status)
@@ -216,7 +291,8 @@ namespace GHelper.AnimeMatrix
             // "off" is a rendered all-black frame.
             if (region == 0xAB)
             {
-                RenderFrame(new byte[] { 0 });
+                SlashRearAnimations.Stop();
+                RenderFrame(new byte[] { 0 }, applyLevelScale: false);
                 return;
             }
             LogInert();
@@ -269,9 +345,24 @@ namespace GHelper.AnimeMatrix
             Logger.WriteLine("SlashRear: device settings (boot/sleep/battery animations, power saving, lid/battery behaviour) do not exist on the LampArray backend and are ignored");
         }
 
-        void RenderFrame(byte[] mono)
+        // applyLevelScale: the frame carries no brightness yet,
+        // so the Slash level (level / 3, read live from config —
+        // the same value AniMatrixControl dispatches on) is
+        // applied to the mono data before tinting. Frames the
+        // base generators pre-scale (battery, audio) pass false.
+        void RenderFrame(byte[] mono, bool applyLevelScale)
         {
             if (!sessionLive) return;
+            if (applyLevelScale)
+            {
+                double scale = AppConfig.Get("matrix_brightness", 0) / 3.0;
+                if (scale < 1.0)
+                {
+                    mono = (byte[])mono.Clone();
+                    for (int i = 0; i < mono.Length; i++)
+                        mono[i] = (byte)(mono[i] * scale);
+                }
+            }
             var frame = RearLampArray.BuildTintedFrame(mono, Aura.RearColor);
             if (frame is null)
             {
