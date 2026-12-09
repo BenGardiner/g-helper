@@ -94,11 +94,27 @@ namespace GHelper.AnimeMatrix
     // entirely.
     // - The Slash settings form's toggles are AniMatrix
     //   controller NVRAM flags (boot / sleep / battery
-    //   animations, dim-on-low-battery, lid and battery
-    //   behaviour) with no equivalent on this hardware. They
-    //   read back as off and writes are dropped (logged once);
-    //   the form's interval slider still stores its config and
-    //   re-applies the running mode, which is harmless.
+    //   animations, lid behaviour) with no equivalent on this
+    //   hardware. They read back as off and writes are dropped
+    //   (logged once); the form's interval slider still stores
+    //   its config and re-applies the running mode, which is
+    //   harmless. Two of the form's power settings are the
+    //   exception — they are host behaviour, not device
+    //   records, so this backend implements them itself (see
+    //   SlashRearPower): the power-saving "Dim on low battery"
+    //   flag + dim level, and "Disable on battery". The form
+    //   un-greys exactly those controls on this backend.
+    // - The backlight timeout (Extra's keyboard_timeout /
+    //   keyboard_ac_timeout) applies to this backend's
+    //   rendering too, host-side, through the same policy
+    //   (SlashRearPower): the timeout's device-side register
+    //   lives on the controller's Aura face and Aura keeps
+    //   writing it exactly as before (the owner's ruling that
+    //   the timeout blanks ALL lights), while the backend
+    //   additionally pauses and releases the bar on the same
+    //   idle policy, so a Slash-driven bar honours the timeout
+    //   whether or not the firmware gates LampArray output by
+    //   that register. The backend never writes the register.
     //
     // Ownership of the bar is single-writer, by last action:
     // AniMatrixControl stops the rear Synthwave animator before
@@ -121,6 +137,22 @@ namespace GHelper.AnimeMatrix
         int optionsBrightness;
         int optionsInterval;
         bool undeliveredLogged;
+
+        // The session's own rendered content, remembered so the
+        // power policy (SlashRearPower) can repaint it when a
+        // suspension lifts or the battery-dim factor changes:
+        // the last committed host-rendered animation, or the
+        // last one-shot frame (stored pre-scale, with its
+        // level-scale flag, so a repaint applies the scales that
+        // are current then). Both null while the session has
+        // rendered nothing of its own — e.g. while the content
+        // is the Synthwave wipe, which AniMatrixControl
+        // dispatches to Aura's driver without involving this
+        // backend's rendering at all; the policy is inert for
+        // such a session by construction.
+        (SlashMode mode, int brightness, int interval)? lastAnimation;
+        byte[]? lastFrameMono;
+        bool lastFrameLevelScale;
 
         // The modes this backend can run — the single definition
         // of backend support the Settings combo's greying keys
@@ -205,13 +237,26 @@ namespace GHelper.AnimeMatrix
                 sessionLive = true;
                 undeliveredLogged = false;
                 current = this;
+                // Start the power policy's watch for this
+                // session (battery dim / off-on-battery /
+                // backlight timeout, SlashRearPower). The hooks
+                // are registered before the watch starts because
+                // its first evaluation runs immediately and can
+                // suspend at once.
+                SlashRearPower.OnSuspend = PowerSuspend;
+                SlashRearPower.OnResume = PowerResume;
+                SlashRearPower.OnDimRefresh = PowerDimRefresh;
+                SlashRearPower.SessionStarted();
             }
             else if (sessionLive)
             {
                 // Brightness Off in the Slash panel: hand the bar
                 // back to firmware / the rear Aura face, exactly
                 // like the Synthwave animator's stop does.
+                SlashRearPower.SessionEnded();
                 sessionLive = false;
+                lastAnimation = null;
+                lastFrameMono = null;
                 if (current == this) current = null;
                 RearLampArray.Release();
             }
@@ -236,10 +281,60 @@ namespace GHelper.AnimeMatrix
             var c = current;
             if (c is null || !c.sessionLive) return;
             SlashRearAnimations.Stop();
+            SlashRearPower.SessionEnded();
             c.sessionLive = false;
+            c.lastAnimation = null;
+            c.lastFrameMono = null;
             current = null;
             RearLampArray.Release();
             Logger.WriteLine("SlashRear: rear light applied, Slash session yielded the bar");
+        }
+
+        // Power-policy hooks (SlashRearPower). The policy owns
+        // the state machine; these carry out its transitions on
+        // the session's own content. A session with no content
+        // of its own (the wipe's) is inert here by construction:
+        // there is nothing to stop, release or repaint.
+
+        void PowerSuspend(SlashRearPower.Suspension reason)
+        {
+            if (!sessionLive) return;
+            SlashRearAnimations.Stop();
+            // Release only if the backend actually put something
+            // on the bar: releasing hands the strip back to its
+            // Aura-face state, which is the blank the timeout /
+            // off-on-battery state means. With no backend
+            // content the bar is not ours to release.
+            if (lastAnimation is not null || lastFrameMono is not null)
+                RearLampArray.Release();
+        }
+
+        void PowerResume()
+        {
+            if (!sessionLive) return;
+            RepaintContent();
+        }
+
+        void PowerDimRefresh()
+        {
+            if (!sessionLive || SlashRearPower.IsSuspended) return;
+            // The animation player pulls the dim factor per
+            // tick, so only a one-shot frame sitting on the
+            // strip needs an explicit repaint at the new factor.
+            if (lastAnimation is not null) return;
+            RepaintContent();
+        }
+
+        void RepaintContent()
+        {
+            if (lastAnimation is { } anim)
+            {
+                SlashRearAnimations.Start(anim.mode, anim.brightness, anim.interval);
+            }
+            else if (lastFrameMono is not null)
+            {
+                RenderFrame(lastFrameMono, lastFrameLevelScale);
+            }
         }
 
         public override void SetMode(SlashMode mode)
@@ -275,10 +370,18 @@ namespace GHelper.AnimeMatrix
             {
                 // Host-rendered interpretation: the player owns
                 // the strip until another apply supersedes it.
-                SlashRearAnimations.Start(mode, optionsBrightness, optionsInterval);
+                // The commit is remembered either way, so a
+                // commit that lands while the power policy has
+                // the bar suspended starts on resume instead of
+                // painting over the blank.
+                lastAnimation = (mode, optionsBrightness, optionsInterval);
+                lastFrameMono = null;
+                if (!SlashRearPower.IsSuspended)
+                    SlashRearAnimations.Start(mode, optionsBrightness, optionsInterval);
                 return;
             }
             SlashRearAnimations.Stop();
+            lastAnimation = null;
 
             if (mode != SlashMode.Static)
                 Logger.WriteLine($"SlashRear: {mode} is an AniMatrix firmware animation, not available on the LampArray backend; showing Static");
@@ -292,6 +395,7 @@ namespace GHelper.AnimeMatrix
         public override void SetCustom(byte[] data, string? log = "Static Data")
         {
             SlashRearAnimations.Stop();
+            lastAnimation = null;
             // The battery percentage pattern arrives through
             // here with a null log, pre-scaled by the base
             // generator (it bakes the brightness level into the
@@ -304,6 +408,7 @@ namespace GHelper.AnimeMatrix
         public override void ContinueCustom(byte[] data, string? log)
         {
             SlashRearAnimations.Stop();
+            lastAnimation = null;
             // The audio pattern arrives pre-scaled by its
             // generator; nothing to apply.
             RenderFrame(data, applyLevelScale: false);
@@ -318,7 +423,19 @@ namespace GHelper.AnimeMatrix
             if (region == 0xAB)
             {
                 SlashRearAnimations.Stop();
+                lastAnimation = null;
                 RenderFrame(new byte[] { 0 }, applyLevelScale: false);
+                return;
+            }
+            // Region 0xA8 is the power-saving flag the Slash
+            // form mirrors next to SetPowerSaving. On this
+            // backend the flag is host state (SlashRearPower),
+            // persisted in config — the same store SetPowerSaving
+            // writes, so the form's two calls can never disagree.
+            if (region == 0xA8)
+            {
+                AppConfig.Set("slash_rear_power_saving", status ? 1 : 0);
+                SlashRearPower.SettingsChanged();
                 return;
             }
             LogInert();
@@ -333,6 +450,11 @@ namespace GHelper.AnimeMatrix
 
         public override bool GetFlag(byte region)
         {
+            // The power-saving flag is host state on this
+            // backend (see SetFlag 0xA8): the form reads it back
+            // from the same store, so the checkbox shows the
+            // truth instead of the inert path's blanket "off".
+            if (region == 0xA8) return AppConfig.Is("slash_rear_power_saving");
             return false;
         }
 
@@ -351,12 +473,29 @@ namespace GHelper.AnimeMatrix
 
         public override void SetPowerSaving(bool status, int percentage = 20)
         {
-            LogInert();
+            // Host-implemented on this backend (SlashRearPower):
+            // the flag and the dim level are persisted in config
+            // (there is no controller record to hold them), and
+            // the policy re-evaluates at once. The level is the
+            // form's slash_dim value; writing it here as well
+            // keeps the pair in one store whichever of the
+            // form's two handlers fired.
+            AppConfig.Set("slash_rear_power_saving", status ? 1 : 0);
+            AppConfig.Set("slash_dim", percentage);
+            Logger.WriteLine($"SlashRear: power saving {(status ? "on" : "off")}, dim level {percentage}% (host-side on this backend)");
+            SlashRearPower.SettingsChanged();
         }
 
         public override void SetLightingOnBattery(bool status)
         {
-            LogInert();
+            // Host-implemented on this backend (SlashRearPower):
+            // "lighting on battery" is the inverse of the form's
+            // matrix_auto config, which the form itself has
+            // already written before calling this — the setting
+            // of record is the config; this call is the trigger
+            // to apply it now. Nothing is persisted here.
+            Logger.WriteLine($"SlashRear: lighting on battery {(status ? "allowed" : "off")} (host-side on this backend)");
+            SlashRearPower.SettingsChanged();
         }
 
         public override void SetLightingOnLidClose(bool status)
@@ -368,7 +507,7 @@ namespace GHelper.AnimeMatrix
         {
             if (inertLogged) return;
             inertLogged = true;
-            Logger.WriteLine("SlashRear: device settings (boot/sleep/battery animations, power saving, lid/battery behaviour) do not exist on the LampArray backend and are ignored");
+            Logger.WriteLine("SlashRear: device settings (boot/sleep/battery animations, lid behaviour) do not exist on the LampArray backend and are ignored");
         }
 
         // The tint this backend's tinted renderings use: the
@@ -408,18 +547,34 @@ namespace GHelper.AnimeMatrix
         // the same value AniMatrixControl dispatches on) is
         // applied to the mono data before tinting. Frames the
         // base generators pre-scale (battery, audio) pass false.
+        // The battery-dim factor (SlashRearPower) composes on
+        // top of either path: it is this backend's own policy,
+        // so it applies to pre-scaled frames too — the shared
+        // generators are not touched.
         void RenderFrame(byte[] mono, bool applyLevelScale)
         {
             if (!sessionLive) return;
-            if (applyLevelScale)
+            // Remember the frame (pre-scale) even while the
+            // power policy has the bar suspended: a pick that
+            // lands during a timeout blank is what the resume
+            // repaints.
+            lastFrameMono = (byte[])mono.Clone();
+            lastFrameLevelScale = applyLevelScale;
+            // Suspended (timeout blank / off on battery): the
+            // blank is a state, not a frame — nothing is
+            // emitted, not even an all-black frame.
+            if (SlashRearPower.IsSuspended) return;
+            double scale = applyLevelScale ? AppConfig.Get("matrix_brightness", 0) / 3.0 : 1.0;
+            double dim = SlashRearPower.BatteryDimFactor;
+            if (scale < 1.0 || dim < 1.0)
             {
-                double scale = AppConfig.Get("matrix_brightness", 0) / 3.0;
+                mono = (byte[])mono.Clone();
                 if (scale < 1.0)
-                {
-                    mono = (byte[])mono.Clone();
                     for (int i = 0; i < mono.Length; i++)
                         mono[i] = (byte)(mono[i] * scale);
-                }
+                if (dim < 1.0)
+                    for (int i = 0; i < mono.Length; i++)
+                        mono[i] = (byte)(mono[i] * dim);
             }
             var frame = RearLampArray.BuildTintedFrame(mono, EffectiveTint);
             if (frame is null)
