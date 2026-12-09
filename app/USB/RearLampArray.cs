@@ -46,6 +46,16 @@ public static class RearLampArray
     static Color[] sent = Array.Empty<Color>();
     static bool[] sentValid = Array.Empty<bool>();
 
+    // The per-lamp intensity level (the multi-update's fourth
+    // per-lamp byte) of the last frame handed to the device.
+    // Callers that never pass an intensity get the long-standing
+    // full level, byte-identical to before; a caller that does
+    // (the rear Synthwave writer, with its session intensity) has
+    // a change of it treated as a change of every lamp, so an
+    // intensity-only change is never swallowed by the colour
+    // delta cache above.
+    static byte sentIntensity = 0xFF;
+
     // Normalised position (0..1) of each lamp along the strip,
     // in frame order, projected from the measured positions.
     static double[] stripPos = Array.Empty<double>();
@@ -131,6 +141,7 @@ public static class RearLampArray
         var keepUpOrder = upOrder;
         var keepSent = sent;
         var keepSentValid = sentValid;
+        var keepSentIntensity = sentIntensity;
         var keepDevice = device;
 
         controlled = false;
@@ -150,6 +161,7 @@ public static class RearLampArray
             upOrder = keepUpOrder;
             sent = keepSent;
             sentValid = keepSentValid;
+            sentIntensity = keepSentIntensity;
             device = keepDevice;
             broken = true;
             failUtc = DateTime.UtcNow;
@@ -341,12 +353,19 @@ public static class RearLampArray
         }
         controlled = false;
         for (int i = 0; i < sentValid.Length; i++) sentValid[i] = false;
+        sentIntensity = 0xFF;
     }
 
     // frame: one colour per lamp, in physical (strip) order.
+    // lampIntensity: the per-lamp intensity level written into
+    // every lamp's update alongside its colour — the LampArray
+    // face's second, independent brightness channel. The default
+    // is the full level every caller has always sent; only the
+    // rear Synthwave writer passes its session intensity, so a
+    // dimmed session reaches the lamps on both channels.
     // Returns false when the frame could not be handed to the device
     // at all, so the caller can fall back for this frame.
-    public static bool SetLamps(Color[] frame)
+    public static bool SetLamps(Color[] frame, byte lampIntensity = 0xFF)
     {
         if (!Available || frame.Length != order.Length) return false;
 
@@ -402,12 +421,19 @@ public static class RearLampArray
         if (!controlled) Control();
         if (!controlled) return false;
 
-        // Collect the lamps whose colour actually changed this tick.
+        // Collect the lamps whose colour actually changed this
+        // tick. A change of the frame's intensity level counts as
+        // a change of every lamp: the intensity byte rides in
+        // every lamp's update, and a lamp whose colour truncated
+        // to the same byte at the new level (a frontier lamp at
+        // fade value 1 scales to 0 at both 1/3 and 2/3) would
+        // otherwise never be re-sent at the new intensity.
+        bool intensityChanged = lampIntensity != sentIntensity;
         var changed = new List<int>();
         for (int pos = 0; pos < order.Length; pos++)
         {
             int id = order[pos];
-            if (!sentValid[id] || sent[id] != frame[pos]) changed.Add(id);
+            if (intensityChanged || !sentValid[id] || sent[id] != frame[pos]) changed.Add(id);
         }
         if (changed.Count == 0) return true;
 
@@ -441,7 +467,7 @@ public static class RearLampArray
                 report[colOff + i * 4] = c.R;
                 report[colOff + i * 4 + 1] = c.G;
                 report[colOff + i * 4 + 2] = c.B;
-                report[colOff + i * 4 + 3] = 0xFF;
+                report[colOff + i * 4 + 3] = lampIntensity;
             }
             Send(report);
             if (broken) return false;
@@ -452,6 +478,7 @@ public static class RearLampArray
             sent[id] = byId[id];
             sentValid[id] = true;
         }
+        sentIntensity = lampIntensity;
         return true;
     }
 
