@@ -80,6 +80,21 @@ namespace GHelper.Helpers
                 "ROG Live Service",
                 "LightingService",
                 "GameSDK Service",
+                // Added 2026-12-14 (user decision): a post-purge hardware
+                // inventory on the Flow Z13 GZ302EA (NFORM) found these
+                // still Running/Auto after the purge above - the Aura
+                // Wallpaper service, the three GlideX services and the
+                // ScreenXpert host service - while the ASUS Update
+                // services were still armed ("asus" Stopped/Auto,
+                // "asusm" Stopped/Manual). All are ASUS app-layer
+                // services that nothing in G-Helper replaces.
+                "Aura Wallpaper Service",
+                "asus",
+                "asusm",
+                "GlideXService",
+                "GlideXServiceExt",
+                "GlideXRemoteService",
+                "AsusScreenXpertHostService",
         };
 
         public static IReadOnlyList<string> PurgeServices => purgeServices;
@@ -278,12 +293,20 @@ namespace GHelper.Helpers
         // "AsusSystemAnalysis_754F3273-0563-4F20-B12F-826510B07474"), so names
         // are prefix-matched, never matched in full.
         //
-        // Deliberately out of scope: the ASUS Update tasks
-        // (ASUSUpdateTaskMachineCore/UA, "ScanForUpdatesAsUser") belong to the
-        // ASUS Update stack, whose services ("asus"/"asusm") are likewise not
-        // in the purge list; and the display/hotplug utilities (ASUS Monitor
-        // Control, ASUSSmartDisplayControl, ASUS Hotplug Controller) are not
-        // companions of any purged service and G-Helper does not replace them.
+        // Scope note (updated 2026-12-14, user decision): the ASUS Update
+        // tasks (ASUSUpdateTaskMachineCore/UA) are NOW in scope - the
+        // "asus"/"asusm" services joined the purge list the same day, which
+        // removed the original reason for excluding their tasks. The same
+        // expansion adds the companion folders of the newly purged
+        // components (GlideX, ScreenXpert, Aura Wallpaper), the ArmouryDevice
+        // framework folder (its AcPowerNotification task still ran after the
+        // service purge), and the P508PowerAgent_sdk task by name.
+        // ("ScanForUpdatesAsUser" stays out: it is a Microsoft InstallService
+        // task, not an ASUS one.) The display/hotplug utilities (ASUS Monitor
+        // Control, ASUSSmartDisplayControl, ASUS Hotplug Controller) remain
+        // deliberately out of scope - they are not companions of any purged
+        // service and G-Helper does not replace them (user reaffirmed
+        // 2026-12-14).
         // The spaced prefix "ASUS Update Checker" (the ASUSSoftwareManager
         // companion) cannot collide with "ASUSUpdateTask..." - the space is
         // part of the prefix.
@@ -293,6 +316,11 @@ namespace GHelper.Helpers
                 "\\ASUSSystemAnalysis\\",
                 "\\ASUSSystemDiagnosis\\",
                 "\\ArmourySocketServer\\",
+                "\\ASUS\\Update\\",
+                "\\GlideX\\",
+                "\\AsusScreenXpert\\",
+                "\\Aura Wallpaper Service\\",
+                "\\ArmouryDevice\\",
         };
 
         static readonly string[] purgeTaskNamePrefixes = {
@@ -302,6 +330,9 @@ namespace GHelper.Helpers
                 "AsusSystemAnalysis",
                 "AsusSystemDiagnosis",
                 "ASUS Update Checker",
+                "ASUSUpdateTask",
+                "AcPowerNotification",
+                "P508PowerAgent_sdk",
         };
 
         // One enumerated scheduled task, carried in a concrete type end to
