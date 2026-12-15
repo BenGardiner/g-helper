@@ -8,6 +8,9 @@ using GHelper.USB;
 using Microsoft.Win32;
 using System.Diagnostics;
 using System.Management;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.RegularExpressions;
 
 namespace GHelper.Input
@@ -16,6 +19,11 @@ namespace GHelper.Input
     public class InputDispatcher
     {
         System.Timers.Timer timer = new System.Timers.Timer(AppConfig.Get("keyboard_timeout_refresh", 1000));
+        System.Timers.Timer slateTimer = new System.Timers.Timer(2000);
+        private static int slateState = -1;
+        private static bool slateElevateSuppressed = false;
+        private static int polledSlateMode = int.MinValue;
+        private static int polledTabletState = int.MinValue;
         public static bool backlightActivity = true;
         public static bool lidClose = false;
         public static bool tentMode = false;
@@ -60,6 +68,9 @@ namespace GHelper.Input
             RegisterKeys();
 
             timer.Elapsed += Timer_Elapsed;
+
+            slateTimer.Elapsed += SlateTimer_Elapsed;
+            slateTimer.Enabled = AppConfig.HasTabletMode();
 
         }
 
@@ -111,13 +122,13 @@ namespace GHelper.Input
             }
 
             InitBacklightTimer();
+            AmbientLight.Init();
             MuteLEDInit();
         }
 
         public static void InitFNLock()
         {
             if (!IsHardwareFnLock()) return;
-            AsusHid.InitInput();
             HardwareFnLock(AppConfig.Is("fn_lock"));
         }
 
@@ -162,7 +173,7 @@ namespace GHelper.Input
 
             if (!AppConfig.Is("skip_hotkeys"))
             {
-                if (AppConfig.IsDUO() || (AppConfig.IsVivoZenbook() && AppConfig.IsOLED()))
+                if (AppConfig.IsDUO() || (AppConfig.IsVivoZenPro() && AppConfig.IsOLED()))
                 {
                     hook.RegisterHotKey(keyModifierAlt, Keys.F7);
                     hook.RegisterHotKey(keyModifierAlt, Keys.F8);
@@ -852,16 +863,286 @@ namespace GHelper.Input
             Program.toast.RunToast(Properties.Strings.WinLockToggle);
         }
 
-        public static void SetSlateMode(int status)
+        private void SlateTimer_Elapsed(object? sender, System.Timers.ElapsedEventArgs e)
         {
+            SyncSlateMode();
+        }
+
+        // Keeps the Windows slate-mode state (ConvertibleSlateMode) in sync with the
+        // keyboard-cover state reported by the firmware, the same way TabletMode()
+        // does when a tablet-mode event (189) arrives. Stock G-Helper only syncs on
+        // that event and at startup, so when nothing re-asserts the state the
+        // persisted registry value can go stale - Windows then believes no keyboard
+        // is attached (touch keyboard icon, on-screen keyboard at the logon screen)
+        // even with the cover on. Polling closes that gap without any ASUS service.
+        public static void SyncSlateMode()
+        {
+            if (!AppConfig.HasTabletMode()) return;
+            if (AppConfig.Is("disable_tablet")) return;
+
+            // When the ASUS Optimization service is running it owns this state
+            // (same hand-off as the keyboard listener in Init) - don't fight it.
+            if (AsusService.IsAsusOptimizationRunning())
+            {
+                slateState = -1;
+                return;
+            }
+
+            int slateMode = Program.acpi.DeviceGet(AsusACPI.SlateMode);
+            int tabletState = Program.acpi.DeviceGet(AsusACPI.TabletState);
+
+            // Log the raw firmware readings whenever they change, so an
+            // attach/detach cycle leaves evidence even when no write follows.
+            if (slateMode != polledSlateMode || tabletState != polledTabletState)
+            {
+                Logger.WriteLine($"Slate poll: SlateMode={slateMode} TabletState={tabletState}");
+                polledSlateMode = slateMode;
+                polledTabletState = tabletState;
+            }
+
+            // Target state, cross-checking both firmware endpoints: slate (0)
+            // when either reports the keyboard unavailable - SlateMode 0, or a
+            // positive TabletState (tablet/tent/rotated) - and laptop (1) only
+            // when SlateMode reports it and TabletState does not contradict.
+            // The cross-check exists because the first hardware test
+            // (2026-10-23, GZ302, services purged) showed attach syncing but
+            // detach leaving Windows in laptop mode (no touch keyboard):
+            // SlateMode alone did not flip back, while TabletState is the
+            // endpoint the machine's own ACPI scan showed answering
+            // Tablet_Notebook (0) with the cover attached - and it is the
+            // second endpoint TabletMode() already consults.
+            int state;
+            if (tabletState > 0 || slateMode == 0) state = 0;
+            else if (slateMode == 1) state = 1;
+            else return; // no trustworthy reading this tick - never guess a state
+
+            if (state == slateState) return;
+            slateState = state;
+
+            object? current = Registry.GetValue(@"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\PriorityControl", "ConvertibleSlateMode", null);
+            if (current is int currentValue && currentValue == state) return;
+
+            Logger.WriteLine($"Slate mode sync: ConvertibleSlateMode -> {state}");
+            if (!SetSlateMode(state) && !ProcessHelper.IsUserAdministrator()) ElevateForSlateSyncOnce();
+        }
+
+        public static bool SetSlateMode(int status)
+        {
+            bool written;
             try
             {
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\PriorityControl", "ConvertibleSlateMode", status, RegistryValueKind.DWord);
+                using RegistryKey slateKey = Registry.LocalMachine.OpenSubKey(
+                    @"System\CurrentControlSet\Control\PriorityControl",
+                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                    RegistryRights.SetValue | RegistryRights.QueryValues);
+                slateKey.SetValue("ConvertibleSlateMode", status, RegistryValueKind.DWord);
                 Logger.WriteLine("Setting ConvertibleSlateMode : " + status);
+                written = true;
             } catch (Exception ex)
             {
                 Logger.WriteLine("Can't set ConvertibleSlateMode: " + ex.Message);
+                written = false;
             }
+
+            if (written) EnsureSlateKeyWriteAccess();
+            return written;
+        }
+
+        // One-time registry permissions fix, applied by an elevated instance
+        // right after a successful slate write: grant the calling user
+        // SetValue on the PriorityControl key, so later unelevated instances
+        // write ConvertibleSlateMode directly instead of needing elevation.
+        //
+        // Why this exists: the boot process resets ConvertibleSlateMode to
+        // slate (0) on every reboot, before the keyboard cover is fully up,
+        // so the first watcher poll after every logon finds a genuine
+        // divergence whose write fails unelevated - an elevation prompt per
+        // boot, for a correction that is needed every single time. Once the
+        // grant exists, the boot correction just happens, silently, in the
+        // user's own session; elevation remains for genuine mid-session
+        // needs only if the grant is ever removed.
+        //
+        // The grant is deliberately narrow: one named user (never a broad
+        // group), SetValue + QueryValues only, on this one key, added to the
+        // existing DACL with the owner and audit sections untouched. It runs
+        // at most once per process run (plain static latch, like the
+        // elevation suppression), and any failure is logged once and never
+        // affects the slate write itself, which has already succeeded by the
+        // time this runs.
+        private static bool slateAccessFixAttempted;
+
+        private static void EnsureSlateKeyWriteAccess()
+        {
+            if (!ProcessHelper.IsUserAdministrator()) return;
+            if (slateAccessFixAttempted) return;
+            slateAccessFixAttempted = true;
+
+            try
+            {
+                SecurityIdentifier? userSid = ResolveCallingUserSid(out string userName);
+                if (userSid is null)
+                {
+                    Logger.WriteLine("Slate sync: could not identify the calling user; registry permissions fix skipped");
+                    return;
+                }
+
+                using RegistryKey key = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\PriorityControl",
+                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                    RegistryRights.ChangePermissions | RegistryRights.ReadPermissions)
+                    ?? throw new InvalidOperationException("PriorityControl key not found");
+
+                // Access view only: read and write back just the DACL, so the
+                // key's owner and audit rules are preserved exactly.
+                RegistrySecurity security = key.GetAccessControl(AccessControlSections.Access);
+                foreach (RegistryAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                {
+                    if (rule.IdentityReference.Equals(userSid)
+                        && rule.AccessControlType == AccessControlType.Allow
+                        && (rule.RegistryRights & RegistryRights.SetValue) != 0)
+                    {
+                        Logger.WriteLine($"Slate sync: {userName} already has write access to the slate-mode registry value");
+                        return;
+                    }
+                }
+
+                security.AddAccessRule(new RegistryAccessRule(
+                    userSid,
+                    RegistryRights.SetValue | RegistryRights.QueryValues,
+                    InheritanceFlags.None,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                key.SetAccessControl(security);
+                Logger.WriteLine($"Slate sync: granted {userName} write access to the slate-mode registry value, so future slate syncs no longer need elevation");
+            }
+            catch (Exception ex)
+            {
+                Logger.WriteLine("Slate sync: registry permissions fix failed: " + ex.Message);
+            }
+        }
+
+        // The account a slate write serves: the user whose data folder this
+        // session actually uses. Logger.appPath follows the config hand-off,
+        // so under an auto-elevation (where this process runs as the admin
+        // but works on the calling user's folder) the profile that owns that
+        // folder is the caller; the profile is matched against ProfileList,
+        // whose subkey names are the SIDs themselves. When no profile
+        // matches (the data folder always sits under one in practice), fall
+        // back to the interactive session user - the person at the keyboard,
+        // which is who an elevation prompt is answered by.
+        private static SecurityIdentifier? ResolveCallingUserSid(out string userName)
+        {
+            userName = "the calling user";
+
+            string? sid = FindProfileSid(Logger.appPath);
+            if (sid is not null)
+            {
+                try
+                {
+                    var identifier = new SecurityIdentifier(sid);
+                    userName = ((NTAccount)identifier.Translate(typeof(NTAccount))).Value;
+                    return identifier;
+                }
+                catch { /* fall through to the session user */ }
+            }
+
+            try
+            {
+                string? account = QuerySessionUser();
+                if (account is not null)
+                {
+                    var identifier = (SecurityIdentifier)new NTAccount(account).Translate(typeof(SecurityIdentifier));
+                    userName = account;
+                    return identifier;
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static string? FindProfileSid(string dataFolder)
+        {
+            try
+            {
+                var ancestors = new List<string>();
+                for (DirectoryInfo? dir = new DirectoryInfo(dataFolder); dir is not null; dir = dir.Parent)
+                    ancestors.Add(dir.FullName.TrimEnd('\\'));
+
+                using RegistryKey? profiles = Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+                if (profiles is null) return null;
+
+                foreach (string sid in profiles.GetSubKeyNames())
+                {
+                    using RegistryKey? entry = profiles.OpenSubKey(sid);
+                    if (entry?.GetValue("ProfileImagePath") is not string imagePath) continue;
+                    string expanded = Environment.ExpandEnvironmentVariables(imagePath).TrimEnd('\\');
+                    if (ancestors.Exists(a => string.Equals(a, expanded, StringComparison.OrdinalIgnoreCase)))
+                        return sid;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private const int WTS_CURRENT_SESSION = -1;
+        private const int WTSUserName = 5;
+        private const int WTSDomainName = 7;
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSQuerySessionInformation(nint hServer, int sessionId, int infoClass, out nint ppBuffer, out int bytesReturned);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(nint pMemory);
+
+        private static string? QuerySessionString(int infoClass)
+        {
+            if (!WTSQuerySessionInformation(nint.Zero, WTS_CURRENT_SESSION, infoClass, out nint buffer, out _))
+                return null;
+            try { return Marshal.PtrToStringUni(buffer); }
+            finally { WTSFreeMemory(buffer); }
+        }
+
+        private static string? QuerySessionUser()
+        {
+            string? user = QuerySessionString(WTSUserName);
+            if (string.IsNullOrEmpty(user)) return null;
+            string? domain = QuerySessionString(WTSDomainName);
+            return string.IsNullOrEmpty(domain) ? user : domain + "\\" + user;
+        }
+
+        // Auto-elevate on need: the user runs G-Helper unelevated by default,
+        // so when a slate sync is genuinely pending (hardware state differs
+        // from the registry value) and the write just failed for want of
+        // administrator rights, relaunch elevated via ProcessHelper.RunAsAdmin
+        // instead of failing silently until the next divergence. RunAsAdmin
+        // relaunches this exe with the "runas" verb and exits this instance;
+        // no slate state has to be handed over, because the elevated
+        // instance's own watcher is state-driven - its first poll sees the
+        // same divergence and performs the pending write. (The caller's
+        // config folder IS handed over, by RunAsAdmin itself - see
+        // DataFolder - so the elevated instance keeps the user's settings.)
+        //
+        // One attempt per process run, by design: the suppression flag is a
+        // plain static, deliberately NOT persisted - a declined prompt must
+        // never mute the next run. The note is logged at the attempt rather
+        // than after it, because RunAsAdmin swallows the decline exception
+        // itself (it logs the UAC cancellation message) and exits the process
+        // when elevation is granted, so "still running afterwards" cannot be
+        // distinguished reliably from here; the line is worded for the
+        // decline case it exists for. After a decline, later divergences keep
+        // attempting (and logging) the write exactly as before, just without
+        // another prompt. Hardware evidence (2026-12-04, GZ302EA, services
+        // purged): unelevated, a detach was polled and logged, the write was
+        // denied, and ConvertibleSlateMode stayed at the stale laptop value.
+        private static void ElevateForSlateSyncOnce()
+        {
+            if (slateElevateSuppressed) return;
+            slateElevateSuppressed = true;
+
+            Logger.WriteLine("Slate sync: requesting elevation to write ConvertibleSlateMode (single attempt per session; if the prompt is declined, auto-elevation is suppressed until restart and slate writes keep failing as logged)");
+            ProcessHelper.RunAsAdmin();
         }
 
         public static void TabletMode()
@@ -1138,6 +1419,7 @@ namespace GHelper.Input
             {
                 Aura.ApplyPower();
                 SetBacklightAuto();
+                Aura.ApplyWheel();
                 Aura.ApplyAura();
             } else
             {
@@ -1151,6 +1433,7 @@ namespace GHelper.Input
             if (lidClose || tentMode) return;
             Aura.ApplyBrightness(GetBacklight(), "Auto");
             backlightActivity = true;
+            AmbientLight.Reset();
         }
 
         public static void StartupBacklight()
