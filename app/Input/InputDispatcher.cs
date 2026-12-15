@@ -931,7 +931,11 @@ namespace GHelper.Input
             bool written;
             try
             {
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\PriorityControl", "ConvertibleSlateMode", status, RegistryValueKind.DWord);
+                using RegistryKey slateKey = Registry.LocalMachine.OpenSubKey(
+                    @"System\CurrentControlSet\Control\PriorityControl",
+                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                    RegistryRights.SetValue | RegistryRights.QueryValues);
+                slateKey.SetValue("ConvertibleSlateMode", status, RegistryValueKind.DWord);
                 Logger.WriteLine("Setting ConvertibleSlateMode : " + status);
                 written = true;
             } catch (Exception ex)
