@@ -959,20 +959,20 @@ namespace GHelper.USB
 
             if (RearMode == AuraMode.SYNTHWAVE)
             {
-                // The rear session takes the same brightness
-                // level the Slash dispatch passes its own session
-                // (matrix_brightness / 3 — Dim 1/3, Medium 2/3,
-                // Bright 1; see StartRearSynthwave). Until the
-                // 2026-12-17 fix this start used the 1.0 default,
-                // so the level was inert for this session — the
-                // owner's MANIFOLD report: Dim / Medium / Bright
-                // changed nothing for the dropdown's Synthwave.
+                // The rear session takes the brightness level
+                // through RearSynthwaveLevelIntensity (Dim 1/6,
+                // Medium 1/3, Bright 1; see there for the tuning
+                // history). Until the 2026-12-17 fix (PR #47)
+                // this start used the 1.0 default, so the level
+                // was inert for this session — the owner's
+                // MANIFOLD report: Dim / Medium / Bright changed
+                // nothing for the dropdown's Synthwave.
                 // StartRearSynthwave stores the intensity before
                 // its already-running check, so this re-assert —
                 // ApplyRearLight runs on every ambient ApplyAura —
                 // also updates a running wipe's intensity in place
                 // when the level changes, with no restart.
-                StartRearSynthwave(AppConfig.Get("matrix_brightness", 0) / 3.0);
+                StartRearSynthwave(RearSynthwaveLevelIntensity(AppConfig.Get("matrix_brightness", 0)));
                 return;
             }
 
@@ -1042,16 +1042,39 @@ namespace GHelper.USB
         static long rearFallbackFrames = 0;
         static bool rearFallbackWriteFailed = false;
 
+        // Session intensity for the rear (ApplyRearLight)
+        // starter, by stored brightness level (matrix_brightness
+        // is the Settings combo's SelectedIndex, stored
+        // verbatim: 0 = Off, 1 = Dim, 2 = Medium, 3 = Bright).
+        // PR #47 first passed the Slash dispatch's level / 3
+        // ladder here (Dim 1/3, Medium 2/3, Bright 1); the owner
+        // tuned this starter on MANIFOLD the same day (PR #48):
+        // Dim halved — "about half as bright again" — and
+        // Medium set to 1/3, so this ladder is Dim 1/6, Medium
+        // 1/3, Bright 1. The Slash dispatch keeps level / 3 for
+        // its own session (a different starter of the same
+        // wipe; deliberately not retuned). Level 0 (Off) maps
+        // to 0.0, as level / 3 did.
+        static double RearSynthwaveLevelIntensity(int level) => level switch
+        {
+            1 => 1.0 / 6.0,
+            2 => 1.0 / 3.0,
+            3 => 1.0,
+            _ => 0.0,
+        };
+
         // Output intensity of the running wipe session, applied
         // to each frame in WriteRearSynthwaveFrame. Both
         // starters pass the Slash brightness level as a fraction
-        // — Dim 1/3, Medium 2/3, Bright 1 — the same scale the
+        // of full: the Slash dispatch (the Synthwave SlashMode
+        // on the rear backend, a fork extra) passes level / 3 —
+        // Dim 1/3, Medium 2/3, Bright 1, the same scale the
         // other software-rendered Slash modes render at
-        // (brightness * 85.333 of 255): the Slash dispatch (the
-        // Synthwave SlashMode on the rear backend, a fork extra)
-        // always did, and the rear Aura path (ApplyRearLight)
-        // does since the 2026-12-17 fix — before that it started
-        // at the 1.0 default and the level never reached it.
+        // (brightness * 85.333 of 255) — and the rear Aura path
+        // (ApplyRearLight) passes RearSynthwaveLevelIntensity
+        // above (Dim 1/6, Medium 1/3, Bright 1 since the
+        // owner's PR #48 tuning; before PR #47 it started at
+        // the 1.0 default and the level never reached it).
         // The wipe's own colours,
         // timing and direction are never touched by this: the
         // frame is dimmed as a whole on the way out, on both
