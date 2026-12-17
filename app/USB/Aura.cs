@@ -959,7 +959,20 @@ namespace GHelper.USB
 
             if (RearMode == AuraMode.SYNTHWAVE)
             {
-                StartRearSynthwave();
+                // The rear session takes the same brightness
+                // level the Slash dispatch passes its own session
+                // (matrix_brightness / 3 — Dim 1/3, Medium 2/3,
+                // Bright 1; see StartRearSynthwave). Until the
+                // 2026-12-17 fix this start used the 1.0 default,
+                // so the level was inert for this session — the
+                // owner's MANIFOLD report: Dim / Medium / Bright
+                // changed nothing for the dropdown's Synthwave.
+                // StartRearSynthwave stores the intensity before
+                // its already-running check, so this re-assert —
+                // ApplyRearLight runs on every ambient ApplyAura —
+                // also updates a running wipe's intensity in place
+                // when the level changes, with no restart.
+                StartRearSynthwave(AppConfig.Get("matrix_brightness", 0) / 3.0);
                 return;
             }
 
@@ -1030,14 +1043,16 @@ namespace GHelper.USB
         static bool rearFallbackWriteFailed = false;
 
         // Output intensity of the running wipe session, applied
-        // to each frame in WriteRearSynthwaveFrame. The rear
-        // Aura path always runs at full intensity (1.0). A
-        // session started from the Slash GUI (the Synthwave
-        // SlashMode on the rear backend, a fork extra) passes
-        // the Slash brightness level as a fraction — Dim 1/3,
-        // Medium 2/3, Bright 1 — the same scale the other
-        // software-rendered Slash modes render at
-        // (brightness * 85.333 of 255). The wipe's own colours,
+        // to each frame in WriteRearSynthwaveFrame. Both
+        // starters pass the Slash brightness level as a fraction
+        // — Dim 1/3, Medium 2/3, Bright 1 — the same scale the
+        // other software-rendered Slash modes render at
+        // (brightness * 85.333 of 255): the Slash dispatch (the
+        // Synthwave SlashMode on the rear backend, a fork extra)
+        // always did, and the rear Aura path (ApplyRearLight)
+        // does since the 2026-12-17 fix — before that it started
+        // at the 1.0 default and the level never reached it.
+        // The wipe's own colours,
         // timing and direction are never touched by this: the
         // frame is dimmed as a whole on the way out, on both
         // channels the LampArray face offers — the frame's
@@ -1166,12 +1181,30 @@ namespace GHelper.USB
                 if (c.R != 0 || c.G != 0 || c.B != 0) { anyLit = true; break; }
             if (!anyLit) return;
 
-            // Slash-GUI sessions run dimmed by the Slash
-            // brightness level (see StartRearSynthwave); the
-            // check above stays on the wipe's own frame, whose
-            // states are never all-black at any intensity.
+            // The wipe's effective intensity is its session
+            // intensity (the brightness level, see
+            // StartRearSynthwave) composed with the rear
+            // backend's battery-dim factor, pulled live on every
+            // frame the way the backend's own renderers pull it
+            // (SlashRearAnimations' per-tick read): on battery
+            // with the Slash form's "Dim on low battery" set,
+            // both Synthwave sessions dim to slash_dim percent,
+            // and returning to AC restores them, with no
+            // bookkeeping here. (Until the 2026-12-17 fix the
+            // factor was never read by the wipe, so the battery
+            // dim could not reach it.) The check above stays on
+            // the wipe's own frame, whose states are never
+            // all-black at any intensity. The composed value
+            // feeds both output channels below — the RGB scaling
+            // and SetLamps' per-lamp intensity byte — and
+            // SetLamps treats an intensity-byte change as a
+            // change of every lamp, so a level or dim change
+            // repaints the strip even when the wipe's own frame
+            // is unchanged; the Aura whole-strip fallback
+            // likewise repaints, its paint colour being compared
+            // only after scaling.
             double intensity;
-            lock (rearSynthwaveLock) intensity = rearSynthwaveIntensity;
+            lock (rearSynthwaveLock) intensity = rearSynthwaveIntensity * SlashRearPower.BatteryDimFactor;
             if (intensity < 1.0)
             {
                 for (int i = 0; i < frame.Length; i++) frame[i] = ScaleRearSynthwaveColor(frame[i], intensity);
