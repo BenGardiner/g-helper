@@ -44,7 +44,13 @@ namespace GHelper.Gpu.AMD;
 // NOT latched: both are retried on a slow cadence, because a failed
 // enumeration at startup (seen on the main Z13 after the Adrenalin
 // uninstall, where ADL was already dead) must not silently disable
-// the last remaining temperature source for the whole session.
+// the last remaining temperature source for the whole session. The
+// all-adapters-failed temperature latch is time-bound for the same
+// reason (a transient all-fail in the seconds after resume from
+// suspend, while the adapters re-enumerate, latched it for the
+// session), and a resolved adapter LUID that the PDH sums no longer
+// contain — LUIDs change across suspend/resume — is dropped and
+// re-resolved instead of being trusted forever.
 internal static class WddmGpuFallback
 {
     private static readonly object Lock = new();
@@ -73,6 +79,7 @@ internal static class WddmGpuFallback
     private static long _resolveAttemptTime = -ResolveRetryMs;
     private static bool _resolveFailureLogged;
     private static bool _resolveFailedBefore;
+    private static bool _luidMissLogged;
 
     private static ulong? TargetLuid()
     {
@@ -117,6 +124,11 @@ internal static class WddmGpuFallback
                 _resolveFailedBefore = false;
                 Logger.WriteLine($"GPU fallback: display adapter resolved on retry (LUID 0x{_targetLuid:X16})");
             }
+            if (_luidMissLogged)
+            {
+                _luidMissLogged = false;
+                Logger.WriteLine($"GPU fallback: display adapter re-resolved after PDH miss (LUID 0x{_targetLuid:X16})");
+            }
             return _targetLuid;
         }
 
@@ -127,6 +139,21 @@ internal static class WddmGpuFallback
             Logger.WriteLine($"GPU fallback: no display adapter resolved (D3DKMT enumeration returned {adapters.Count}, PDH adapters {pdhCount}); will retry");
         }
         return null;
+    }
+
+    // Drops the latched adapter resolution (see GetLoadPercent):
+    // the next TargetLuid call re-resolves against the current
+    // adapter set, throttled by ResolveRetryMs as usual, so a
+    // stale LUID cannot spin re-resolution on every poll.
+    private static void InvalidateTargetLuid(ulong staleLuid)
+    {
+        _adapterResolved = false;
+        _targetLuid = null;
+        if (!_luidMissLogged)
+        {
+            _luidMissLogged = true;
+            Logger.WriteLine($"GPU fallback: resolved adapter (LUID 0x{staleLuid:X16}) absent from PDH GPU Engine sums; will re-resolve");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -149,7 +176,22 @@ internal static class WddmGpuFallback
             Dictionary<ulong, double>? sums = Pdh.CollectAdapterSums();
             if (sums is null) return null;
 
-            if (!sums.TryGetValue((ulong)luid, out double total)) return null;
+            if (!sums.TryGetValue((ulong)luid, out double total))
+            {
+                // The sums were read but hold no instance for the
+                // resolved adapter: its LUID went stale. Adapter
+                // LUIDs change across suspend/resume, so after a
+                // resume the PDH instances are keyed by LUIDs the
+                // latched resolution predates, and trusting it
+                // returned null for the rest of the session. Drop
+                // the resolution and retry once against the sums
+                // already collected; if re-resolution is throttled
+                // or also misses, the next poll tries again.
+                InvalidateTargetLuid((ulong)luid);
+                ulong? reresolved = TargetLuid();
+                if (reresolved is null || !sums.TryGetValue((ulong)reresolved, out total))
+                    return null;
+            }
             _load = (int)Math.Round(Math.Clamp(total, 0, 100));
             return _load;
         }
@@ -168,6 +210,11 @@ internal static class WddmGpuFallback
             if (Environment.TickCount64 - _tempTime < CacheMs) return _temp;
             _tempTime = Environment.TickCount64;
             _temp = null;
+
+            // A previous all-adapters-failed latch expires on its
+            // cooldown; clearing it here gives this poll one fresh
+            // query round (see Kmt.ClearTempLatchIfCooldownElapsed).
+            Kmt.ClearTempLatchIfCooldownElapsed();
 
             // The resolved target adapter goes first; if it yields no
             // plausible temperature, every other enumerated adapter is
@@ -191,9 +238,11 @@ internal static class WddmGpuFallback
 
             // Every adapter we know about hard-failed: latch the
             // temperature source off (with one log line) instead of
-            // re-querying broken adapters on every poll. An adapter
-            // that answered with no sensor (temperature 0) is not a
-            // failure and does not count towards the latch.
+            // re-querying broken adapters on every poll. The latch
+            // is time-bound (Kmt.TempRetryMs), not a session
+            // sentence — see ClearTempLatchIfCooldownElapsed. An
+            // adapter that answered with no sensor (temperature 0)
+            // is not a failure and does not count towards the latch.
             if (tried.Count > 0)
             {
                 bool allFailed = true;
@@ -783,6 +832,27 @@ internal static class WddmGpuFallback
         private static bool _tempFailed;
         private static readonly HashSet<ulong> _tempFailedAdapters = new();
 
+        // The all-adapters-failed latch (LatchTempFailed) is
+        // time-bound on the same slow cadence as the other retries
+        // here, NOT a session latch: in the seconds after resume
+        // from suspend the adapters are still re-enumerating and
+        // every perf-data query hard-fails, and the permanent
+        // latch turned that one transient moment into no GPU
+        // temperature until the next restart (owner's main Z13,
+        // 2026-12-17). When the cooldown elapses, the latch and
+        // the per-adapter failures that produced it are cleared
+        // and one fresh query round is allowed; if that round
+        // fails on every adapter again, the latch re-arms for
+        // another cooldown, so genuinely broken adapters are
+        // still not re-queried on every poll. Permanent failures
+        // — the perf-data layout mismatch and unexpected
+        // exceptions in QueryTemperatureC — set _tempFailed
+        // instead and are never cleared.
+        private const int TempRetryMs = 30000;
+
+        private static bool _tempLatched;
+        private static long _tempLatchTime = -TempRetryMs;
+
         public static List<ulong> EnumAdapterLuids()
         {
             var luids = new List<ulong>();
@@ -830,23 +900,39 @@ internal static class WddmGpuFallback
         // (open or perf-data query failed), as opposed to answering
         // with no sensor reading.
         public static bool IsTempAdapterFailed(ulong luid)
-            => _tempFailed || _tempFailedAdapters.Contains(luid);
+            => _tempFailed || _tempLatched || _tempFailedAdapters.Contains(luid);
 
         public static void LatchTempFailed()
         {
-            if (_tempFailed) return;
-            _tempFailed = true;
+            if (_tempFailed || _tempLatched) return;
+            _tempLatched = true;
+            _tempLatchTime = Environment.TickCount64;
             Logger.WriteLine("GPU fallback: D3DKMT temperature failed on every adapter; temperature fallback disabled");
+        }
+
+        // Clears the time-bound latch (and the per-adapter
+        // failures that produced it) once TempRetryMs has elapsed,
+        // so the caller's next query round starts fresh. Called
+        // from GetTemperatureC before it consults the failure
+        // state. Logs the recovery once per latch episode.
+        public static void ClearTempLatchIfCooldownElapsed()
+        {
+            if (!_tempLatched) return;
+            if (Environment.TickCount64 - _tempLatchTime < TempRetryMs) return;
+            _tempLatched = false;
+            _tempFailedAdapters.Clear();
+            Logger.WriteLine("GPU fallback: D3DKMT temperature retry after failure cooldown");
         }
 
         public static int? QueryTemperatureC(ulong luid)
         {
             // A hard failure disables only the adapter that produced
             // it; the caller moves on to the next one. The global
-            // _tempFailed latch is set by LatchTempFailed once every
-            // known adapter has failed (and directly, below, for
-            // failures that are not adapter-specific).
-            if (_tempFailed || _tempFailedAdapters.Contains(luid)) return null;
+            // all-failed latch is set by LatchTempFailed once every
+            // known adapter has failed (time-bound, see
+            // TempRetryMs); _tempFailed is set directly, below, for
+            // the permanent failures that are not adapter-specific.
+            if (_tempFailed || _tempLatched || _tempFailedAdapters.Contains(luid)) return null;
 
             uint hAdapter = 0;
             try
