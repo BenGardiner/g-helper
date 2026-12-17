@@ -51,19 +51,25 @@ namespace GHelper.AnimeMatrix
     // session and registers the suspend / resume / refresh
     // hooks; the renderers (SlashRearAnimations, SlashDeviceRear.
     // RenderFrame) consult the factor and the suspension state.
-    // Nothing here is referenced by SlashDevice, AniMatrixControl
-    // or Aura, and on real AniMatrix hardware the class is never
-    // touched — the controller applies both features itself.
+    // The one reference from outside the backend is the wipe:
+    // Aura's WriteRearSynthwaveFrame pulls BatteryDimFactor per
+    // frame (2026-12-17 fix, the rear line's own PR — Synthwave
+    // work lives in its own PRs). Nothing here is referenced by
+    // SlashDevice or AniMatrixControl, and on real AniMatrix
+    // hardware the class is never touched — the controller
+    // applies both features itself.
     //
-    // Scope note: the policy gates only the backend's own
-    // rendering. A session whose content is the rear Synthwave
-    // wipe (dispatched by AniMatrixControl to Aura's driver)
-    // has no backend content to gate — the backend never
-    // committed a frame or an animation for it — so suspension
-    // takes no action there and the factor is never read by the
-    // wipe. Applying these factors to the wipe is a separate
-    // change, under the owner's rule that Synthwave work lives
-    // in its own PRs.
+    // Scope note: the policy's suspension gates only the
+    // backend's own rendering. A session whose content is the
+    // rear Synthwave wipe (dispatched by AniMatrixControl to
+    // Aura's driver) has no backend content to gate — the
+    // backend never committed a frame or an animation for it —
+    // so suspension still takes no action there; gating the
+    // wipe (timeout blank / off-on-battery) remains a separate,
+    // unmade decision. The dim factor is no longer part of that
+    // exclusion: since the 2026-12-17 fix the wipe composes it
+    // into its effective intensity, so the battery dim reaches
+    // both Synthwave sessions as it reaches the backend's modes.
     public static class SlashRearPower
     {
         public enum Suspension { None, Timeout, BatteryOff }
