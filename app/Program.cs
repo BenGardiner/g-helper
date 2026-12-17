@@ -45,13 +45,40 @@ namespace GHelper
         // The main entry point for the application
         public static void Main(string[] args)
         {
+            // Config hand-off (fork addition): a self-relaunch (auto-elevate
+            // on need, purge button, ...) carries the calling user's data
+            // folder as a "configdir=<path>" argument, so this instance keeps
+            // using the caller's config instead of the admin account's own
+            // profile. This must be parsed before anything touches AppConfig
+            // or Logger - both resolve the data folder from the current
+            // account's profile on first use. The token is not an action: it
+            // is filtered out wherever it appears, and it is honoured only
+            // when it names an existing folder literally called "GHelper"
+            // (the shape of a real profile data folder); anything else is
+            // ignored and the instance uses its own profile, exactly like
+            // stock. See DataFolder for the rationale.
+            string action = "";
+            foreach (string arg in args)
+            {
+                if (arg.StartsWith(DataFolder.ArgPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string candidate = arg.Substring(DataFolder.ArgPrefix.Length).Trim('"');
+                    if (candidate.Length > 0 && Directory.Exists(candidate) &&
+                        string.Equals(Path.GetFileName(candidate.TrimEnd('\\')), "GHelper", StringComparison.OrdinalIgnoreCase))
+                        DataFolder.Override = candidate;
+                }
+                else if (action.Length == 0)
+                {
+                    action = arg;
+                }
+            }
+            if (DataFolder.Override is not null)
+                Logger.WriteLine("Data folder hand-off: using the calling user's config folder " + DataFolder.Override);
+
             Application.SetHighDpiMode(HighDpiMode.SystemAware);
 
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Logger.WriteLine("Unhandled: " + e.ExceptionObject);
             TaskScheduler.UnobservedTaskException += (s, e) => { Logger.WriteLine("Unobserved: " + e.Exception); e.SetObserved(); };
-
-            string action = "";
-            if (args.Length > 0) action = args[0];
 
             if (action == "charge")
             {
@@ -193,6 +220,11 @@ namespace GHelper
                     settingsForm.extraForm = new Extra();
                     settingsForm.extraForm.Show();
                     settingsForm.extraForm.ServiesToggle();
+                    break;
+                case "purge-services":
+                    settingsForm.extraForm = new Extra();
+                    settingsForm.extraForm.Show();
+                    settingsForm.extraForm.PurgeServices();
                     break;
                 case "uv":
                     Startup.ReScheduleAdmin();
@@ -414,6 +446,12 @@ namespace GHelper
             SchedulePowerCheck();
         }
 
+        public static bool IsTaskbarTop()
+        {
+            var rect = new Helpers.RECT();
+            return User32.GetWindowRect(Helpers.NativeMethods.FindWindow("Shell_TrayWnd", null), ref rect) && rect.top <= 0 && rect.right - rect.left > rect.bottom - rect.top;
+        }
+
         public static void SettingsToggle(bool checkForFocus = true, bool trayClick = false)
         {
             if (settingsForm.Visible)
@@ -438,7 +476,7 @@ namespace GHelper
 
                 settingsForm.Location = screen.WorkingArea.Location;
                 settingsForm.Left = screen.WorkingArea.Right - 10 - settingsForm.Width;
-                settingsForm.Top = screen.WorkingArea.Top - screen.Bounds.Top > screen.Bounds.Bottom - screen.WorkingArea.Bottom ? screen.WorkingArea.Top + 10 : screen.WorkingArea.Bottom - 10 - settingsForm.Height;
+                settingsForm.Top = IsTaskbarTop() ? screen.WorkingArea.Top + 10 : screen.WorkingArea.Bottom - 10 - settingsForm.Height;
 
                 settingsForm.Show();
                 settingsForm.ShowAll();
@@ -448,7 +486,7 @@ namespace GHelper
                 if (AppConfig.IsAlly())
                     settingsForm.Top = Math.Max(10, screen.Bounds.Height - 110 - settingsForm.Height);
                 else
-                    settingsForm.Top = screen.WorkingArea.Top - screen.Bounds.Top > screen.Bounds.Bottom - screen.WorkingArea.Bottom ? screen.WorkingArea.Top + 10 : screen.WorkingArea.Bottom - 10 - settingsForm.Height;
+                    settingsForm.Top = IsTaskbarTop() ? screen.WorkingArea.Top + 10 : screen.WorkingArea.Bottom - 10 - settingsForm.Height;
 
                 settingsForm.VisualiseGPUMode();
             }
@@ -502,6 +540,7 @@ namespace GHelper
                     if (acpi.IsConnected()) acpi.DeviceSet(AsusACPI.BatteryLimit, limit, "Limit");
                     else AsusACPI.DeviceSetWmi(AsusACPI.BatteryLimit, limit);
                 }
+                if (acpi.IsConnected()) Logger.WriteLine("Startup Eco flag : " + acpi.DeviceGet(AsusACPI.GPUEco));
             }
             catch (Exception ex)
             {

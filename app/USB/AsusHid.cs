@@ -10,7 +10,7 @@ public static class AsusHid
     public const byte INPUT_ID = 0x5a;
     public const byte AURA_ID = 0x5d;
 
-    public static int[] MAIN_AURA_PIDS = { 0x1a30, 0x1854, 0x1869, 0x1866, 0x19b6, 0x1822, 0x1837, 0x1854, 0x184a, 0x183d, 0x8502, 0x1807, 0x17e0, 0x1abe, 0x1b4c, 0x1b6e, 0x1b2c, 0x8854, 0x1CE7, 0x1ce6, 0x1bf2, 0x1bf3, 0x1cd7, 0x1cd8 };
+    public static int[] MAIN_AURA_PIDS = { 0x1a30, 0x1854, 0x1869, 0x1866, 0x19b6, 0x1822, 0x1837, 0x1854, 0x184a, 0x183d, 0x8502, 0x1807, 0x17e0, 0x1abe, 0x1b4c, 0x1b6e, 0x1b2c, 0x8854, 0x1CE7, 0x1ce6, 0x1bf2, 0x1bf3, 0x1cd7, 0x1cd8, 0x4b42 };
     public static int[] REAR_LIGHT_PIDS = { 0x18c6 };
     public static int[] ALL_PIDS = MAIN_AURA_PIDS.Concat(REAR_LIGHT_PIDS).ToArray();
 
@@ -99,7 +99,7 @@ public static class AsusHid
                 if (z13 is not null) return z13.Open();
             }
 
-            if (AppConfig.IsS17())
+            if (AppConfig.IsS17() && reportId == INPUT_ID)
             {
                 var s17 = devices.Where(device => device.ProductID == 0x18c6).FirstOrDefault();
                 if (s17 is not null) return s17.Open();
@@ -209,6 +209,64 @@ public static class AsusHid
             Logger.WriteLine($"Error setting feature on HID device: {ex.Message} {BitConverter.ToString(data, 0, Math.Min(16, data.Length))}");
             DisposeAuraStream();
             if (retry) SetFeatureAura(data, false);
+        }
+    }
+
+    // Cached stream for the rear light's Aura face, used by the rear
+    // Synthwave whole-strip fallback (Aura.WriteRearSynthwaveFrame).
+    // The fallback writes at animation frame rate; the generic Write
+    // path enumerates and opens the device on every call, and driving
+    // HidSharp enumeration at frame rate is the prime suspect in the
+    // 2026-12-16 USER-object exhaustion crash (Win32Exception 1158).
+    // This path opens the device once and reuses the stream; a failed
+    // write drops the cache, and re-open attempts are throttled to one
+    // per RearStreamRetryMs, so a missing or broken device cannot spin
+    // the enumeration either. Nothing is logged per write here — the
+    // caller logs fallback state transitions only.
+    static HidStream? rearStream;
+    static long rearStreamRetryAfter = 0;
+    const int RearStreamRetryMs = 5000;
+
+    static void DisposeRearStream()
+    {
+        rearStream?.Dispose();
+        rearStream = null;
+    }
+
+    public static bool WriteRearCached(List<byte[]> dataList)
+    {
+        lock (hidLock)
+        {
+            if (rearStream == null)
+            {
+                if (Environment.TickCount64 < rearStreamRetryAfter) return false;
+                rearStreamRetryAfter = Environment.TickCount64 + RearStreamRetryMs;
+                try
+                {
+                    var device = FindDevices(AURA_ID, REAR_LIGHT_PIDS)?.FirstOrDefault();
+                    if (device == null) return false;
+                    rearStream = device.Open();
+                }
+                catch (Exception)
+                {
+                    rearStream = null;
+                    return false;
+                }
+                if (rearStream == null) return false;
+                rearStreamRetryAfter = 0;
+            }
+
+            try
+            {
+                foreach (var data in dataList) rearStream.Write(data);
+                return true;
+            }
+            catch (Exception)
+            {
+                DisposeRearStream();
+                rearStreamRetryAfter = Environment.TickCount64 + RearStreamRetryMs;
+                return false;
+            }
         }
     }
 

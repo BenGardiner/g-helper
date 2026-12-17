@@ -3,7 +3,10 @@ using GHelper.Helpers;
 
 public static class Logger
 {
-    public static string appPath = Environment.GetFolderPath(ProcessHelper.IsRunningAsSystem() ? Environment.SpecialFolder.CommonApplicationData : Environment.SpecialFolder.ApplicationData) + "\\GHelper";
+    // The log lives in the same data folder as the config, so it follows the
+    // same hand-off: an auto-elevated instance keeps logging into the calling
+    // user's folder instead of switching to the admin profile's (see DataFolder).
+    public static string appPath = DataFolder.Override ?? (Environment.GetFolderPath(ProcessHelper.IsRunningAsSystem() ? Environment.SpecialFolder.CommonApplicationData : Environment.SpecialFolder.ApplicationData) + "\\GHelper");
     public static string logFile = appPath + "\\log.txt";
 
     private static readonly Random _random = new Random();
@@ -35,7 +38,14 @@ public static class Logger
         try
         {
             var file = File.ReadAllLines(logFile);
-            int skip = Math.Max(0, file.Count() - 2000);
+            // Retention raised 2,000 -> 20,000 lines (2026-12-17): at the
+            // old cap a burst of per-frame logging (the rear fallback spam
+            // that preceded the 2026-12-16 handle-exhaustion crash) could
+            // erase a full day of history within minutes, destroying the
+            // evidence needed to diagnose the crash. Per-frame rear
+            // logging is also gone now (state transitions only), so this
+            // cap is belt-and-braces.
+            int skip = Math.Max(0, file.Count() - 20000);
             File.WriteAllLines(logFile, file.Skip(skip).ToArray());
         }
         catch { }
