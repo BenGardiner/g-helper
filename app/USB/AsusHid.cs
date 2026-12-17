@@ -212,6 +212,64 @@ public static class AsusHid
         }
     }
 
+    // Cached stream for the rear light's Aura face, used by the rear
+    // Synthwave whole-strip fallback (Aura.WriteRearSynthwaveFrame).
+    // The fallback writes at animation frame rate; the generic Write
+    // path enumerates and opens the device on every call, and driving
+    // HidSharp enumeration at frame rate is the prime suspect in the
+    // 2026-12-16 USER-object exhaustion crash (Win32Exception 1158).
+    // This path opens the device once and reuses the stream; a failed
+    // write drops the cache, and re-open attempts are throttled to one
+    // per RearStreamRetryMs, so a missing or broken device cannot spin
+    // the enumeration either. Nothing is logged per write here — the
+    // caller logs fallback state transitions only.
+    static HidStream? rearStream;
+    static long rearStreamRetryAfter = 0;
+    const int RearStreamRetryMs = 5000;
+
+    static void DisposeRearStream()
+    {
+        rearStream?.Dispose();
+        rearStream = null;
+    }
+
+    public static bool WriteRearCached(List<byte[]> dataList)
+    {
+        lock (hidLock)
+        {
+            if (rearStream == null)
+            {
+                if (Environment.TickCount64 < rearStreamRetryAfter) return false;
+                rearStreamRetryAfter = Environment.TickCount64 + RearStreamRetryMs;
+                try
+                {
+                    var device = FindDevices(AURA_ID, REAR_LIGHT_PIDS)?.FirstOrDefault();
+                    if (device == null) return false;
+                    rearStream = device.Open();
+                }
+                catch (Exception)
+                {
+                    rearStream = null;
+                    return false;
+                }
+                if (rearStream == null) return false;
+                rearStreamRetryAfter = 0;
+            }
+
+            try
+            {
+                foreach (var data in dataList) rearStream.Write(data);
+                return true;
+            }
+            catch (Exception)
+            {
+                DisposeRearStream();
+                rearStreamRetryAfter = Environment.TickCount64 + RearStreamRetryMs;
+                return false;
+            }
+        }
+    }
+
     public static void DebugScanAllAsusDevices()
     {
         try
