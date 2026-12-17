@@ -1018,6 +1018,17 @@ namespace GHelper.USB
         static RearSynthwaveWipe? rearSynthwaveWipe;
         static Color rearSynthwaveColor = Color.Empty;
 
+        // Whole-strip fallback bookkeeping (2026-12-17): while the
+        // LampArray face is unavailable the wipe falls back to Aura
+        // whole-strip writes. Only the transitions in and out of that
+        // state are logged (with the fallback frame count on exit) —
+        // per-frame logging here once produced ~24 lines/second and
+        // truncated the log's own history during the 2026-12-16
+        // handle-exhaustion crash.
+        static bool rearFallbackActive = false;
+        static long rearFallbackFrames = 0;
+        static bool rearFallbackWriteFailed = false;
+
         // Output intensity of the running wipe session, applied
         // to each frame in WriteRearSynthwaveFrame. The rear
         // Aura path always runs at full intensity (1.0). A
@@ -1076,6 +1087,11 @@ namespace GHelper.USB
         {
             lock (rearSynthwaveLock)
             {
+                if (rearFallbackActive)
+                {
+                    rearFallbackActive = false;
+                    Logger.WriteLine($"Rear: Aura fallback ended with the session ({rearFallbackFrames} fallback frames written)");
+                }
                 rearSynthwaveActive = false;
                 rearSynthwaveWipe = null;
                 rearSynthwaveIntensity = 1.0;
@@ -1173,11 +1189,18 @@ namespace GHelper.USB
                 // intensity the byte is 0xFF, exactly what
                 // SetLamps has always sent, so the Aura path's
                 // packets are unchanged.
-                if (RearLampArray.SetLamps(frame, (byte)Math.Round(intensity * 255))) return;
+                if (RearLampArray.SetLamps(frame, (byte)Math.Round(intensity * 255)))
+                {
+                    if (rearFallbackActive)
+                    {
+                        rearFallbackActive = false;
+                        Logger.WriteLine($"Rear: LampArray path recovered — Aura fallback off ({rearFallbackFrames} fallback frames written)");
+                    }
+                    return;
+                }
                 // The LampArray write failed mid-flight; use the Aura
                 // whole-strip write for this frame (and, the driver
-                // having marked itself broken, for the rest of the
-                // session).
+                // having marked itself broken, until it recovers).
             }
 
             lock (rearSynthwaveLock)
@@ -1187,8 +1210,30 @@ namespace GHelper.USB
                 rearSynthwaveColor = paint;
             }
 
+            // Whole-strip fallback. Until the 2026-12-17 fix this
+            // called AsusHid.Write per changed frame — a full HID
+            // enumeration + open + 3 writes + 3 log lines per frame
+            // (~8/s in the crash-day log), the enumeration churn
+            // implicated in the 2026-12-16 USER-object exhaustion
+            // crash (Win32Exception 1158). The write now goes over a
+            // cached, throttled-reopen stream (AsusHid.WriteRearCached)
+            // and only the fallback state transitions are logged.
+            if (!rearFallbackActive)
+            {
+                rearFallbackActive = true;
+                rearFallbackFrames = 0;
+                rearFallbackWriteFailed = false;
+                Logger.WriteLine("Rear: LampArray path unavailable — Aura whole-strip fallback active");
+            }
+            rearFallbackFrames++;
+
             int _speed = (Speed == AuraSpeed.Normal) ? 0xeb : (Speed == AuraSpeed.Fast) ? 0xf5 : 0xe1;
-            AsusHid.Write(new List<byte[]> { AuraMessage(AuraMode.AuraStatic, paint, paint, _speed), MESSAGE_SET, MESSAGE_APPLY }, "Rear", AsusHid.REAR_LIGHT_PIDS);
+            if (!AsusHid.WriteRearCached(new List<byte[]> { AuraMessage(AuraMode.AuraStatic, paint, paint, _speed), MESSAGE_SET, MESSAGE_APPLY })
+                && !rearFallbackWriteFailed)
+            {
+                rearFallbackWriteFailed = true;
+                Logger.WriteLine("Rear: Aura fallback stream unavailable — fallback frames dropped until it returns");
+            }
         }
 
         static Color ScaleRearSynthwaveColor(Color c, double intensity) =>
