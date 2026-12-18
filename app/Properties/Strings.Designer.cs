@@ -2988,7 +2988,7 @@ namespace GHelper.Properties {
         }
 
         /// <summary>
-        ///   Looks up a localized string similar to Dim on low battery.
+        ///   Looks up a localized string similar to Dim on battery.
         /// </summary>
         internal static string SlashDimOnLowBattery {
             get {

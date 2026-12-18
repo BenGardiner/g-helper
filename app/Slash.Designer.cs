@@ -237,7 +237,7 @@ namespace GHelper
             checkPowerSaving.Padding = new Padding(3);
             checkPowerSaving.Size = new Size(280, 48);
             checkPowerSaving.TabIndex = 0;
-            checkPowerSaving.Text = "Dim on low battery";
+            checkPowerSaving.Text = "Dim on battery";
             checkPowerSaving.UseVisualStyleBackColor = true;
             //
             // checkBatteryLevel
