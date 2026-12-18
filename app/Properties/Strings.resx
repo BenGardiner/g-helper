@@ -1101,7 +1101,7 @@ from heating up the sleeping laptop and draining the battery.</value>
     <value>Battery level indicator</value>
   </data>
   <data name="SlashDimOnLowBattery" xml:space="preserve">
-    <value>Dim on low battery</value>
+    <value>Dim on battery</value>
   </data>
   <data name="SystemDefault" xml:space="preserve">
     <value>System Default</value>
