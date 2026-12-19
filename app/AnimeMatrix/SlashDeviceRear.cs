@@ -1,4 +1,4 @@
-using GHelper.AnimeMatrix.Communication;
+﻿using GHelper.AnimeMatrix.Communication;
 using GHelper.USB;
 using System.Drawing;
 
@@ -52,16 +52,18 @@ namespace GHelper.AnimeMatrix
     //   backend's mode path — SetMode / SetOptions / Save never
     //   see it. On real AniMatrix hardware the Settings combo
     //   greys it out; this backend is the only one that runs it.
-    // - Six of the firmware animations — Bounce, Loading, Flow,
-    //   Spectrum, Hazard, Ramp — are rendered on the host by
-    //   SlashRearAnimations: original interpretations of the
-    //   named effects for this strip, played as per-lamp frames
-    //   over the LampArray face. They are not the AniMatrix
-    //   firmware effects (the app carries no frame data for
-    //   those); they are what the names honestly support on an
-    //   11-lamp diagonal.
+    // - Seven of the firmware animations — Bounce, Loading,
+    //   Flow, Spectrum, Hazard, Ramp, GameOver — are rendered
+    //   on the host by SlashRearAnimations, played as per-lamp
+    //   frames over the LampArray face. Bounce, Loading,
+    //   Spectrum and Ramp are original interpretations of the
+    //   named effects for this strip; Flow, Hazard and GameOver
+    //   are reproductions of ASUS's published preview GIFs for
+    //   those patterns, measured at 7-segment resolution (see
+    //   SlashRearAnimations). None of them is the AniMatrix
+    //   firmware effect itself.
     // - The remaining modes (Slash, BitStream, Transmission,
-    //   Flux, Phantom, Interfacing, GameOver, Start, Buzzer,
+    //   Flux, Phantom, Interfacing, Start, Buzzer,
     //   FX1-FX3) are animations computed by the AniMatrix
     //   controller's firmware from a mode-code byte, with no
     //   host-renderable identity on this strip (see
