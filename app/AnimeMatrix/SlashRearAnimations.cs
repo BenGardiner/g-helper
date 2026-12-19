@@ -1,4 +1,4 @@
-using GHelper.USB;
+﻿using GHelper.USB;
 using System.Drawing;
 
 namespace GHelper.AnimeMatrix
@@ -23,10 +23,28 @@ namespace GHelper.AnimeMatrix
     // Slash, BitStream, Transmission, Flux, Phantom and
     // Interfacing have no visual identity separable on this strip
     // from the six above (or none the name supports at all), FX1-3
-    // are unnamed slots, and GameOver / Start / Buzzer are event
-    // one-shots, not looping running modes. They remain greyed in
-    // the combo on this backend (the support predicate lives in
+    // are unnamed slots, and Start / Buzzer are event one-shots
+    // with no published reference. They remain greyed in the
+    // combo on this backend (the support predicate lives in
     // SlashDeviceRear.RunsOnRearBackend).
+    //
+    // Vendor reproductions (2026-12-18): Flow, Hazard and
+    // GameOver are no longer interpretations. ASUS publishes
+    // preview GIFs for exactly these three Slash patterns (its
+    // Slash Lighting FAQ), and the tables below are those GIFs
+    // measured frame by frame at the vendor strip's 7-segment
+    // resolution (segment coverage, quantised), resampled onto
+    // the 11 lamps by nearest segment centre. The GIFs are
+    // preview renders, not hardware captures; the claim is
+    // fidelity to the preview. GameOver is a firmware one-shot
+    // played here as a loop of its preview cycle (1.69 s),
+    // because as a running-mode combo entry a loop is the only
+    // honest shape the existing player offers. The three vendor
+    // patterns carry NO non-zero floor: their dark frames and
+    // dark pauses are part of the measured sequence, so the
+    // floor rule below applies only to the four remaining
+    // interpretations (Bounce, Loading, Spectrum, Ramp), and
+    // the player's all-black guard exempts the vendor modes.
     //
     // Player mechanics mirror the rear Synthwave driver in
     // Aura.cs: a 50 ms System.Timers.Timer, a lock, frames built
@@ -46,9 +64,10 @@ namespace GHelper.AnimeMatrix
     // backend's effective tint, under which an exactly-black
     // stored colour also counts as unset (SlashDeviceRear.
     // EffectiveTint). Spectrum is inherently chromatic and
-    // renders in full colour. Every pattern carries a non-zero
-    // floor, so no animation frame is ever all-black; Dark and
-    // brightness Off remain the only dark states.
+    // renders in full colour. The interpretation patterns carry
+    // a non-zero floor, so no interpretation frame is ever
+    // all-black; the vendor reproductions' measured dark phases
+    // are the one exception (see above).
     //
     // Brightness: the Slash brightness level (Dim / Medium /
     // Bright) scales every frame on the way out as level / 3 —
@@ -72,9 +91,112 @@ namespace GHelper.AnimeMatrix
         {
             SlashMode.Bounce, SlashMode.Loading, SlashMode.Flow,
             SlashMode.Spectrum, SlashMode.Hazard, SlashMode.Ramp,
+            SlashMode.GameOver,
         };
 
         public static bool IsAnimation(SlashMode mode) => animations.Contains(mode);
+
+        // The vendor-reproduction modes: their frames come from
+        // the measured preview-GIF tables below, not from a
+        // formula, and their dark phases are intentional.
+        public static bool IsVendorReproduction(SlashMode mode) =>
+            mode is SlashMode.Flow or SlashMode.Hazard or SlashMode.GameOver;
+
+        static readonly double[][] VendorFlow =
+        {
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 1.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.00 },
+            new double[] { 1.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.00 },
+            new double[] { 0.00, 1.00, 1.00, 0.00, 1.00, 1.00, 0.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.45, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.45, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.45, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 1.00, 0.45, 0.00, 0.45, 1.00, 0.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 0.00, 1.00 },
+            new double[] { 1.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.45 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+        };
+
+        static readonly double[][] VendorHazard =
+        {
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.45, 0.45, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.00, 0.45 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.45, 1.00, 0.45 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.45, 1.00, 1.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.45, 0.00, 1.00, 0.45 },
+            new double[] { 0.00, 0.45, 0.00, 0.45, 0.00, 1.00, 1.00 },
+            new double[] { 0.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 0.00, 1.00, 0.45, 0.00, 0.45, 1.00, 1.00 },
+            new double[] { 0.00, 1.00, 0.45, 0.00, 0.45, 1.00, 1.00 },
+            new double[] { 0.00, 1.00, 0.45, 0.00, 0.45, 1.00, 1.00 },
+            new double[] { 0.00, 1.00, 0.45, 0.00, 0.45, 1.00, 1.00 },
+            new double[] { 0.00, 0.45, 1.00, 0.00, 1.00, 1.00, 1.00 },
+            new double[] { 0.00, 0.00, 1.00, 0.00, 1.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 1.00, 0.00, 1.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.45, 0.45, 1.00, 1.00, 1.00 },
+            new double[] { 0.00, 1.00, 0.45, 0.00, 0.45, 1.00, 1.00 },
+            new double[] { 0.45, 0.00, 1.00, 0.00, 1.00, 0.45, 0.45 },
+            new double[] { 0.45, 0.00, 0.45, 0.00, 0.45, 0.00, 1.00 },
+            new double[] { 0.45, 0.45, 0.00, 0.00, 0.00, 0.45, 1.00 },
+            new double[] { 0.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 0.00, 0.45, 0.00, 0.00, 0.00, 1.00, 0.45 },
+            new double[] { 0.45, 0.00, 0.00, 0.00, 0.00, 0.45, 0.45 },
+            new double[] { 0.45, 0.00, 0.00, 0.00, 0.00, 0.00, 1.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.45 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+        };
+
+        static readonly double[][] VendorGameOver =
+        {
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 0.00, 0.00, 0.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 1.00, 1.00, 1.00, 0.00, 0.00 },
+            new double[] { 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00 },
+            new double[] { 0.00, 0.00, 0.00, 1.00, 0.00, 0.00, 0.00 },
+            new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 },
+            new double[] { 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00 },
+            new double[] { 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00 },
+                    new double[] { 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00 },
+        };
+
 
         static System.Timers.Timer? timer;
         static readonly object playerLock = new();
@@ -108,7 +230,9 @@ namespace GHelper.AnimeMatrix
                 blackDropLogged = false;
                 running = true;
             }
-            Logger.WriteLine($"SlashRearAnim: {animation} (host-rendered interpretation)");
+            Logger.WriteLine(IsVendorReproduction(animation)
+                ? $"SlashRearAnim: {animation} (host-rendered from the ASUS preview GIF)"
+                : $"SlashRearAnim: {animation} (host-rendered interpretation)");
             if (timer is null)
             {
                 timer = new System.Timers.Timer(TickMs);
@@ -171,8 +295,9 @@ namespace GHelper.AnimeMatrix
                 tickMode = mode;
             }
 
-            // Never emit an all-black frame: every pattern has a
-            // non-zero floor, so an all-zero frame can only be a
+            // Never emit an all-black frame from an
+            // interpretation pattern: those have a non-zero
+            // floor, so an all-zero frame can only be a
             // zero brightness scale leaking through (brightness
             // Off stops the player instead of starting it, so this
             // is a guard, not a path). The drop is logged once per
@@ -182,7 +307,7 @@ namespace GHelper.AnimeMatrix
             bool anyLit = false;
             foreach (var c in frame)
                 if (c.R != 0 || c.G != 0 || c.B != 0) { anyLit = true; break; }
-            if (!anyLit)
+            if (!anyLit && !IsVendorReproduction(tickMode))
             {
                 if (!blackDropLogged)
                 {
@@ -225,10 +350,25 @@ namespace GHelper.AnimeMatrix
         }
 
         // Per-lamp intensity of the tinted patterns, in travel
-        // coordinates: u in [0, count), phase in seconds. Every
-        // pattern's floor is non-zero by design.
+        // coordinates: u in [0, count), phase in seconds. The
+        // interpretation patterns' floors are non-zero by
+        // design; the vendor tables contain real zeros.
         static double Intensity(SlashMode animation, int u, int count, double p)
         {
+            // Vendor reproductions play their measured tables:
+            // the GIF frame at the phase, the lamp's segment.
+            if (IsVendorReproduction(animation))
+            {
+                var (table, cycle) = animation switch
+                {
+                    SlashMode.Flow => (VendorFlow, 1.37),
+                    SlashMode.Hazard => (VendorHazard, 2.12),
+                    _ => (VendorGameOver, 1.69),
+                };
+                int frame = (int)(p % cycle / cycle * table.Length);
+                int segment = Math.Clamp((int)((u + 0.5) * 7.0 / count), 0, 6);
+                return table[frame][segment];
+            }
             switch (animation)
             {
                 case SlashMode.Bounce:
@@ -251,19 +391,6 @@ namespace GHelper.AnimeMatrix
                     if (u < Math.Floor(head)) return 1.0;
                     if (u == Math.Floor(head)) return 0.55 + 0.45 * Math.Sin(p * 6);
                     return 0.06;
-                }
-                case SlashMode.Flow:
-                {
-                    // One sine wave on the strip, travelling toward
-                    // the top (period 5 s).
-                    return 0.58 + 0.42 * Math.Sin(2 * Math.PI * (u / (double)count - p / 5.0));
-                }
-                case SlashMode.Hazard:
-                {
-                    // Alternating halves, swapping every 0.55 s.
-                    bool bottom = u < count / 2.0;
-                    bool first = Math.Floor(p / 0.55) % 2 == 0;
-                    return bottom == first ? 1.0 : 0.08;
                 }
                 case SlashMode.Ramp:
                 {
