@@ -258,12 +258,26 @@ public static class RearLampArray
         return null;
     }
 
+    // F3: every stream this class opens carries the shared
+    // timeout bound (see AsusHid.HidStreamTimeoutMs). The class's
+    // transfers are feature reports, which HidSharp cannot time
+    // out — the bound covers the data paths and documents the
+    // intent; the feature path's protection is the narrowed
+    // hidLock plus F2 keeping resume work off the UI thread.
+    static HidStream OpenStream(HidDevice dev)
+    {
+        var s = dev.Open();
+        s.ReadTimeout = AsusHid.HidStreamTimeoutMs;
+        s.WriteTimeout = AsusHid.HidStreamTimeoutMs;
+        return s;
+    }
+
     static bool Reopen()
     {
         if (stream != null) return true;
         try
         {
-            stream = device!.Open();
+            stream = OpenStream(device!);
             failLogged = false;
             return true;
         }
@@ -462,7 +476,7 @@ public static class RearLampArray
             HidStream? candidate = null;
             if (fresh != null)
             {
-                try { candidate = fresh.Open(); }
+                try { candidate = OpenStream(fresh); }
                 catch (Exception ex) { Logger.WriteLine($"RearLampArray: revalidation open failed {ex.Message}"); }
             }
             if (candidate != null)

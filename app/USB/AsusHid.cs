@@ -16,6 +16,29 @@ public static class AsusHid
 
     public static readonly object hidLock = new();
 
+    // F3: the bound on a single HID data transfer. Every stream
+    // opened in this class (and in RearLampArray, which shares
+    // hidLock) gets these timeouts, so one device that never
+    // answers can hold a caller — and, through hidLock, every
+    // other HID caller — for at most this long per transfer
+    // instead of on the OS HID stack's unbounded schedule (a
+    // wedged rear controller cost ~3 s per output write in the
+    // 2026-12-29 hibernate hang, and nothing bounded a feature
+    // transfer at all). Honest limit: HidSharp applies these to
+    // data Read/Write only; SetFeature/GetFeature have no
+    // HidSharp timeout, so feature transfers remain bounded only
+    // by the OS — which is why F3 also narrows the lock (below)
+    // and F2 keeps this work off the UI thread.
+    public const int HidStreamTimeoutMs = 1000;
+
+    static HidStream OpenWithTimeout(HidDevice device)
+    {
+        var stream = device.Open();
+        stream.ReadTimeout = HidStreamTimeoutMs;
+        stream.WriteTimeout = HidStreamTimeoutMs;
+        return stream;
+    }
+
     static HidStream? auraStream;
     static int auraFeatLen;
     static byte[]? auraScratch;
@@ -126,16 +149,22 @@ public static class AsusHid
 
     public static void WriteInput(byte[] data, string? log = "USB")
     {
-        lock (hidLock)
-        foreach (var device in FindDevices(INPUT_ID))
+        // F3: enumeration and open happen OUTSIDE hidLock; the lock
+        // covers only the transfer itself. This used to hold the
+        // lock across the whole enumerate-open-write loop, so one
+        // slow device stalled every other HID caller behind its
+        // enumeration as well as its transfer.
+        var devices = FindDevices(INPUT_ID)?.ToList();
+        if (devices is null) return;
+        foreach (var device in devices)
         {
             try
             {
-                using (var stream = device.Open())
+                using (var stream = OpenWithTimeout(device))
                 {
                     var payload = new byte[device.GetMaxFeatureReportLength()];
                     Array.Copy(data, payload, data.Length);
-                    stream.SetFeature(payload);
+                    lock (hidLock) stream.SetFeature(payload);
                     if (log is not null) Logger.WriteLine($"{log} {device.ProductID.ToString("X")}|{device.GetMaxFeatureReportLength()}: {BitConverter.ToString(data)}");
                 }
             }
@@ -162,15 +191,18 @@ public static class AsusHid
         var devices = FindDevices(AURA_ID, pids);
         if (devices is null) return;
 
-        lock (hidLock)
+        // F3: as in WriteInput — the device is opened outside
+        // hidLock and the lock covers each transfer only, instead
+        // of the whole enumerate-open-write sequence for every
+        // device in the list.
         foreach (var device in devices)
             try
             {
-                using (var stream = device.Open())
+                using (var stream = OpenWithTimeout(device))
                     foreach (var data in dataList)
                         try
                         {
-                            stream.Write(data);
+                            lock (hidLock) stream.Write(data);
                             if (log is not null) Logger.WriteLine($"{log} {device.ProductID.ToString("X")}: {BitConverter.ToString(data)}");
                         }
                         catch (Exception ex)
@@ -245,7 +277,7 @@ public static class AsusHid
                 {
                     var device = FindDevices(AURA_ID, REAR_LIGHT_PIDS)?.FirstOrDefault();
                     if (device == null) return false;
-                    rearStream = device.Open();
+                    rearStream = OpenWithTimeout(device);
                 }
                 catch (Exception)
                 {

@@ -780,14 +780,17 @@ namespace GHelper
                             Logger.WriteLine("Lid Closed");
                             BatteryControl.AutoBattery();
                             InputDispatcher.lidClose = AniMatrixControl.lidClose = true;
-                            Aura.ApplyBrightness(0, "Lid");
+                            // F2: ApplyBrightness is synchronous HID work;
+                            // it does not run on the UI thread (see the
+                            // Monitor Power On branch below).
+                            Task.Run(() => Aura.ApplyBrightness(0, "Lid"));
                             matrixControl.SetLidMode();
                             break;
                         case 1:
                             Logger.WriteLine("Lid Open");
                             InputDispatcher.InitFNLock();
                             InputDispatcher.lidClose = AniMatrixControl.lidClose = false;
-                            Aura.ApplyBrightness(InputDispatcher.GetBacklight(), "Lid");
+                            Task.Run(() => Aura.ApplyBrightness(InputDispatcher.GetBacklight(), "Lid"));
                             matrixControl.SetLidMode();
                             break;
                     }
@@ -804,15 +807,39 @@ namespace GHelper
                     {
                         case 0:
                             Logger.WriteLine("Monitor Power Off");
-                            Aura.SleepBrightness();
+                            // F2: SleepBrightness writes to every input
+                            // device synchronously — the 2026-12-29 hang
+                            // log shows this branch running against a
+                            // rear controller that was already timing
+                            // out. Off the UI thread, like the rest of
+                            // the power cascade.
+                            Task.Run(() => Aura.SleepBrightness());
                             XGM.NotifyShutdown();
                             Program.hardwareOverlay?.SuspendForDisplayOff();
                             break;
                         case 1:
                             Logger.WriteLine("Monitor Power On");
                             GPUModeControl.suspended = false;
-                            Thread.Sleep(1000);
-                            if (!Program.SetAutoModes(wakeup: true)) BatteryControl.AutoBattery();
+                            // F2: this branch used to sleep 1 s and then
+                            // run the full SetAutoModes cascade —
+                            // synchronous device work, a whole re-apply
+                            // of every subsystem — HERE, on the UI
+                            // thread. Against a device that answers
+                            // slowly or not at all (the rear controller
+                            // in the 2026-12-29 hibernate hang, timing
+                            // out on every call before the hibernate)
+                            // that parks the message loop for the
+                            // duration of the slowest transfer, and
+                            // nothing bounds a transfer. Dispatch the
+                            // cascade the way Program.PowerModeChanged
+                            // dispatches its own (SchedulePowerCheck /
+                            // threadpool) and return from WndProc at
+                            // once; the settle delay moves with it.
+                            Task.Run(() =>
+                            {
+                                Thread.Sleep(1000);
+                                if (!Program.SetAutoModes(wakeup: true)) BatteryControl.AutoBattery();
+                            });
                             Task.Delay(2000).ContinueWith(_ => InputDispatcher.InitFNLock());
                             PeripheralsProvider.RestoreKeyboardLighting();
                             Program.hardwareOverlay?.ResumeForDisplayOn();
