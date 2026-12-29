@@ -51,6 +51,19 @@ namespace GHelper.Input
         static bool isTUF = AppConfig.IsTUF();
 
         KeyboardListener listener;
+
+        // F4: serialises the listener swap in Init(). Init() is
+        // called from several unsynchronised threads (SetAutoModes,
+        // every HID device-list change in PeripheralsProvider, the
+        // ASUS service path, Extra) and the dispose/create pair was
+        // not atomic: two overlapping calls could both create a
+        // KeyboardListener, the field kept the last one, and the
+        // other loop leaked — live, never disposed, still reading
+        // the keyboard. The 2026-12-29 hibernate-hang log shows
+        // four concurrent Listen() loops exiting in the same second
+        // after a resume. Exactly one listener may ever be live.
+        readonly object listenerSwapLock = new();
+
         KeyboardHook hook = new KeyboardHook();
 
         public InputDispatcher()
@@ -105,20 +118,23 @@ namespace GHelper.Input
 
         public void Init()
         {
-            if (listener is not null) listener.Dispose();
-
-            Program.acpi.DeviceInit();
-            MKeyControl.ApplyAll();
-
-            if (!AsusService.IsAsusOptimizationRunning())
+            lock (listenerSwapLock)
             {
-                Program.acpi.DeviceGet(AsusACPI.CameraShutter);
-                listener = new KeyboardListener(HandleEvent);
-                InitCamera();
-            }
-            else
-            {
-                Logger.WriteLine("Optimization service is running");
+                if (listener is not null) listener.Dispose();
+
+                Program.acpi.DeviceInit();
+                MKeyControl.ApplyAll();
+
+                if (!AsusService.IsAsusOptimizationRunning())
+                {
+                    Program.acpi.DeviceGet(AsusACPI.CameraShutter);
+                    listener = new KeyboardListener(HandleEvent);
+                    InitCamera();
+                }
+                else
+                {
+                    Logger.WriteLine("Optimization service is running");
+                }
             }
 
             InitBacklightTimer();
