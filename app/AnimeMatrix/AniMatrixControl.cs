@@ -51,34 +51,30 @@ namespace GHelper.AnimeMatrix
         private int slashBrightness = 0;
         private SlashMode slashMode;
 
+        // Set when the rear LampArray device was absent at startup
+        // (F1, the companion to RearLampArray's absent-device
+        // retry): the constructor could not build the rear
+        // backend, but the device may enumerate later — above all
+        // in the re-enumeration churn after a resume, the
+        // 2026-12-29 MANIFOLD case, where two launches in a row
+        // missed a wedged controller and the bar stayed dark for
+        // the whole session. TryLateAttachRear() builds the
+        // backend on the first SetDevice() after the device
+        // appears.
+        private bool rearLateAttach;
+
         public AniMatrixControl(SettingsForm settingsForm)
         {
             settings = settingsForm;
-            if (!AppConfig.IsSlash() && !AppConfig.IsAnimeMatrix() && !RearLampArray.Available) return;
+            if (!AppConfig.IsSlash() && !AppConfig.IsAnimeMatrix() && !RearLampArray.Available)
+            {
+                rearLateAttach = true;
+                return;
+            }
 
             try
             {
-                if (AppConfig.IsSlash())
-                {
-                    deviceSlash = SlashDevice.Detect();
-                }
-                else if (AppConfig.IsAnimeMatrix())
-                {
-                    deviceMatrix = new AnimeMatrixDevice();
-                }
-                else
-                {
-                    // No AniMatrix hardware, but a LampArray rear
-                    // light bar is present (ROG Flow Z13): the
-                    // Slash GUI drives it through the compat
-                    // backend instead. Presence is probed from
-                    // the device itself, not the model string.
-                    deviceSlash = new SlashDeviceRear();
-                }
-
-                matrixTimer = new System.Timers.Timer(100);
-                matrixTimer.Elapsed += MatrixTimer_Elapsed;
-
+                Attach();
             }
             catch (Exception ex)
             {
@@ -87,11 +83,63 @@ namespace GHelper.AnimeMatrix
 
         }
 
+        // The constructor's attach body, shared with the late
+        // attach below so a backend built after startup is built
+        // exactly the way the startup one is.
+        void Attach()
+        {
+            if (AppConfig.IsSlash())
+            {
+                deviceSlash = SlashDevice.Detect();
+            }
+            else if (AppConfig.IsAnimeMatrix())
+            {
+                deviceMatrix = new AnimeMatrixDevice();
+            }
+            else
+            {
+                // No AniMatrix hardware, but a LampArray rear
+                // light bar is present (ROG Flow Z13): the
+                // Slash GUI drives it through the compat
+                // backend instead. Presence is probed from
+                // the device itself, not the model string.
+                deviceSlash = new SlashDeviceRear();
+            }
+
+            matrixTimer = new System.Timers.Timer(100);
+            matrixTimer.Elapsed += MatrixTimer_Elapsed;
+        }
+
+        // F1 late attach: when the rear device was absent at
+        // startup, build the rear backend on the first call after
+        // it appears. Reading RearLampArray.Available is what
+        // drives that class's absent-device re-probe (cooldown
+        // cadence), so this costs one enumeration per cooldown
+        // while the device is missing and nothing once it lands.
+        // Called at the top of SetDevice(), which the power,
+        // device-event and settings paths all funnel through.
+        void TryLateAttachRear()
+        {
+            if (!rearLateAttach || deviceSlash is not null || deviceMatrix is not null) return;
+            if (!RearLampArray.Available) return;
+            try
+            {
+                Attach();
+                rearLateAttach = false;
+                Logger.WriteLine("AniMatrixControl: rear LampArray device arrived after startup; rear backend attached late");
+            }
+            catch (Exception ex)
+            {
+                Logger.WriteLine(ex.Message);
+            }
+        }
+
         bool disposed;
 
         public void SetDevice(bool wakeUp = false)
         {
             if (disposed) return;
+            TryLateAttachRear();
             if (deviceMatrix is not null) SetMatrix(wakeUp);
             if (deviceSlash is not null) SetSlash(wakeUp);
         }

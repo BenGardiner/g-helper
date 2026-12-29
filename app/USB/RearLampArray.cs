@@ -36,6 +36,7 @@ public static class RearLampArray
     // precisely the gap both paths guard (tick counts do not).
     static DateTime lastFrameUtc; // last SetLamps call
     static DateTime failUtc;      // last write failure
+    static DateTime missUtc;      // last probe that found NO device (absent, not failed)
     const int GapRevalidateMs = 2000; // silence after which device-state claims are re-validated
     const int RetryCooldownMs = 5000; // delay before a failed device is re-probed
 
@@ -108,15 +109,59 @@ public static class RearLampArray
             // (2026-12-07).
             if (broken && failUtc != default && DateTime.UtcNow - failUtc >= TimeSpan.FromMilliseconds(RetryCooldownMs))
                 Reprobe();
-            if (!probed && !Probe() && probeFailed)
+            if (!probed)
             {
-                // Present but unreadable: retry on the write-failure
-                // cooldown rather than latching "probed" for the
-                // whole session (the pre-recovery behaviour, which
-                // made a transient probe failure at startup a
-                // permanent one).
-                broken = true;
-                failUtc = DateTime.UtcNow;
+                if (!Probe())
+                {
+                    if (probeFailed)
+                    {
+                        // Present but unreadable: retry on the write-failure
+                        // cooldown rather than latching "probed" for the
+                        // whole session (the pre-recovery behaviour, which
+                        // made a transient probe failure at startup a
+                        // permanent one).
+                        broken = true;
+                        failUtc = DateTime.UtcNow;
+                    }
+                    else
+                    {
+                        // Absent: NOT a stable fact, whatever the older
+                        // comment on Probe() claimed. A rear controller
+                        // that misses its enumeration window at launch —
+                        // classically in the re-enumeration churn after a
+                        // hibernate, which is exactly how the owner's
+                        // MANIFOLD unit lost its bar on 2026-12-29 — used
+                        // to latch `probed` for the whole session: the
+                        // device could come back a minute later and no
+                        // code path ever probed again, so the bar stayed
+                        // dark until the app restarted. Arm the same
+                        // retry cooldown as the failure paths instead;
+                        // the re-probe below picks the device up when
+                        // it appears.
+                        missUtc = DateTime.UtcNow;
+                    }
+                }
+            }
+            else if (!broken && device == null && missUtc != default && DateTime.UtcNow - missUtc >= TimeSpan.FromMilliseconds(RetryCooldownMs))
+            {
+                // The absent-device retry: re-probe at the cooldown
+                // cadence until the device appears. Re-arm BEFORE
+                // probing so a still-absent device is retried on the
+                // same cadence, not on every Available read.
+                missUtc = DateTime.UtcNow;
+                probed = false;
+                if (Probe())
+                {
+                    missUtc = default;
+                    Logger.WriteLine("RearLampArray: device appeared after an absent probe; available again");
+                }
+                else if (probeFailed)
+                {
+                    // It appeared between the two probes but cannot
+                    // be read: hand over to the write-failure path.
+                    broken = true;
+                    failUtc = DateTime.UtcNow;
+                }
             }
             return !broken && device != null && order.Length > 0;
         }
@@ -171,8 +216,11 @@ public static class RearLampArray
 
     // Returns true when the strip was probed and its lamps read.
     // Sets probeFailed when a device was found but could not be
-    // read (transient — worth a retry); an absent device is a
-    // stable fact and leaves probeFailed false.
+    // read (transient — worth a retry); an absent device leaves
+    // probeFailed false, and the Available getter retries it on
+    // the same cooldown (see missUtc there) — absence at one
+    // instant, above all in a post-resume enumeration window, is
+    // not a lifetime fact about the machine.
     static bool Probe()
     {
         probed = true;
